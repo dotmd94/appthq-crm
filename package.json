@@ -6,7 +6,8 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "dev": "node server.js"
+    "dev": "node server.js",
+    "build": "node scripts/migrate.mjs"
   },
   "engines": {
     "node": ">=22"
@@ -15,11 +16,8 @@
     "@electric-sql/pglite": "^0.6.3",
     "cookie-parser": "^1.4.7",
     "express": "^4.21.2",
-    "next": "^16.5.3",
     "nodemailer": "^6.9.16",
     "pdfkit": "^0.15.2",
-    "pg": "^8.23.1",
-    "react": "^19.3.1",
-    "react-dom": "^19.3.1"
+    "pg": "^8.23.1"
   }
 }

@@ -13,11 +13,8 @@ const { mailConfig, sendReportEmail } = require("./lib/mail");
 const PORT = Number(process.env.PORT || 3847);
 const COOKIE = "ahq_session";
 
-store.ensureAuth();
-store.ensureSessionSecret();
-store.seedIfEmpty();
-
 const app = express();
+app.set("trust proxy", 1);
 app.use(express.urlencoded({ extended: false }));
 app.use(express.json());
 app.use(cookieParser());
@@ -71,16 +68,32 @@ function options(list, selected) {
     .join("");
 }
 
-function signedIn(req) {
+function cookieOptions() {
+  return {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: store.onVercel() || process.env.NODE_ENV === "production",
+  };
+}
+
+function route(handler) {
+  return (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next);
+}
+
+async function signedIn(req) {
   const token = req.cookies[COOKIE];
   if (!token) return false;
-  return Boolean(store.db.prepare("SELECT token FROM sessions WHERE token = ?").get(token));
+  return Boolean(await store.one("SELECT token FROM sessions WHERE token = $1", [token]));
 }
 
 function requireAuth(req, res, next) {
-  if (signedIn(req)) return next();
-  if (req.path.startsWith("/api/")) return res.status(401).json({ error: "Sign in required" });
-  return res.redirect("/login");
+  signedIn(req)
+    .then((ok) => {
+      if (ok) return next();
+      if (req.path.startsWith("/api/")) return res.status(401).json({ error: "Sign in required" });
+      return res.redirect("/login");
+    })
+    .catch(next);
 }
 
 function layout({ title, nav, body, flash }) {
@@ -121,11 +134,16 @@ function layout({ title, nav, body, flash }) {
 
 function takeFlash(req) {
   const flash = req.cookies.ahq_flash;
-  return flash ? JSON.parse(flash) : null;
+  if (!flash) return null;
+  try {
+    return JSON.parse(flash);
+  } catch {
+    return null;
+  }
 }
 
 function setFlash(res, text, kind = "ok") {
-  res.cookie("ahq_flash", JSON.stringify({ text, kind }), { httpOnly: true, sameSite: "lax", maxAge: 8000 });
+  res.cookie("ahq_flash", JSON.stringify({ text, kind }), { ...cookieOptions(), maxAge: 8000 });
 }
 
 function clearFlash(res) {
@@ -149,7 +167,7 @@ function leadForm(lead = {}, clients) {
     .concat(
       clients.map(
         (c) =>
-          `<option value="${c.id}"${Number(lead.client_id) === c.id ? " selected" : ""}>${esc(c.company_name)}</option>`
+          `<option value="${c.id}"${Number(lead.client_id) === Number(c.id) ? " selected" : ""}>${esc(c.company_name)}</option>`
       )
     )
     .join("");
@@ -249,68 +267,88 @@ function readClientBody(body) {
 }
 
 async function createHandover(leadId) {
-  const lead = store.leadById(leadId);
-  const client = lead && lead.client_id ? store.clientById(lead.client_id) : null;
+  const lead = await store.leadById(leadId);
+  const client = lead && lead.client_id ? await store.clientById(lead.client_id) : null;
   if (!lead || !client) throw new Error("Assign the lead to a client before generating a handover report.");
   const filename = `handover-${lead.appointment_id || lead.id}.pdf`;
-  const pdfPath = path.join(store.REPORT_DIR, `${Date.now()}-${filename}`);
-  await writeHandoverPdf(pdfPath, { client, lead });
+  const pdf = await writeHandoverPdf({ client, lead });
   const mail = await sendReportEmail({
     to: client.email,
     subject: `AppointmentHQ qualified appointment ${lead.appointment_id || ""}`.trim(),
     text: `A qualified buyer appointment has been assigned to ${client.company_name}. The PDF report is attached.`,
-    pdfPath,
+    pdf,
     filename,
   });
-  const result = store.db
-    .prepare(
-      `INSERT INTO reports (kind, client_id, lead_id, pdf_path, email_to, email_status, email_detail, created_at)
-       VALUES ('handover', ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(client.id, lead.id, pdfPath, client.email || "", mail.status, mail.detail, store.nowIso());
-  return { reportId: Number(result.lastInsertRowid), mail, pdfPath };
+  const row = await store.one(
+    `INSERT INTO reports (kind, client_id, lead_id, pdf_bytes, filename, email_to, email_status, email_detail, created_at)
+     VALUES ('handover', $1, $2, $3, $4, $5, $6, $7, $8)
+     RETURNING id`,
+    [client.id, lead.id, pdf, filename, client.email || "", mail.status, mail.detail, store.nowIso()]
+  );
+  return { reportId: Number(row.id), mail, pdf };
 }
 
 async function createCycleReport(clientId, cycle) {
-  const client = store.clientById(clientId);
+  const client = await store.clientById(clientId);
   if (!client) throw new Error("Client not found");
-  const leads = store.leadsForClientCycle(client.id, cycle.start, cycle.end);
+  const leads = await store.leadsForClientCycle(client.id, cycle.start, cycle.end);
   const filename = `cycle-${client.id}-${cycle.start}.pdf`;
-  const pdfPath = path.join(store.REPORT_DIR, `${Date.now()}-${filename}`);
-  await writeCyclePdf(pdfPath, { client, cycle, leads, sentCount: leads.length });
+  const pdf = await writeCyclePdf({ client, cycle, leads, sentCount: leads.length });
   const mail = await sendReportEmail({
     to: client.email,
     subject: `AppointmentHQ cycle report ${cycle.start} to ${cycle.end}`,
     text: `Attached is the AppointmentHQ report of qualified appointments sent to ${client.company_name} from ${cycle.start} to ${cycle.end}.`,
-    pdfPath,
+    pdf,
     filename,
   });
-  const result = store.db
-    .prepare(
-      `INSERT INTO reports (kind, client_id, cycle_start, cycle_end, pdf_path, email_to, email_status, email_detail, created_at)
-       VALUES ('cycle', ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(client.id, cycle.start, cycle.end, pdfPath, client.email || "", mail.status, mail.detail, store.nowIso());
-  return { reportId: Number(result.lastInsertRowid), mail, pdfPath, count: leads.length };
+  const row = await store.one(
+    `INSERT INTO reports (kind, client_id, cycle_start, cycle_end, pdf_bytes, filename, email_to, email_status, email_detail, created_at)
+     VALUES ('cycle', $1, $2, $3, $4, $5, $6, $7, $8, $9)
+     RETURNING id`,
+    [client.id, cycle.start, cycle.end, pdf, filename, client.email || "", mail.status, mail.detail, store.nowIso()]
+  );
+  return { reportId: Number(row.id), mail, pdf, count: leads.length };
 }
 
 async function sendDueCycleReports() {
-  const clients = store.db.prepare("SELECT * FROM clients WHERE status = 'Active'").all();
+  const clients = await store.query("SELECT * FROM clients WHERE status = 'Active'");
   for (const client of clients) {
     for (const cycle of store.completedCycles(client.billing_start_date)) {
-      const existing = store.db
-        .prepare("SELECT id FROM reports WHERE kind = 'cycle' AND client_id = ? AND cycle_start = ? AND cycle_end = ?")
-        .get(client.id, cycle.start, cycle.end);
+      const existing = await store.one(
+        "SELECT id FROM reports WHERE kind = 'cycle' AND client_id = $1 AND cycle_start = $2 AND cycle_end = $3",
+        [client.id, cycle.start, cycle.end]
+      );
       if (!existing) await createCycleReport(client.id, cycle);
     }
   }
 }
 
-app.get("/login", (req, res) => {
-  if (signedIn(req)) return res.redirect("/");
-  const flash = takeFlash(req);
-  clearFlash(res);
-  res.send(`<!DOCTYPE html>
+app.use(
+  route(async (req, res, next) => {
+    await store.init();
+    next();
+  })
+);
+
+async function runCycleCron(req, res) {
+  const secret = (process.env.CRON_SECRET || "").trim();
+  if (!secret || req.headers.authorization !== `Bearer ${secret}`) {
+    return res.status(401).send("Unauthorized");
+  }
+  await sendDueCycleReports();
+  res.json({ ok: true });
+}
+
+app.get("/api/cron/cycle-reports", route(runCycleCron));
+app.post("/api/cron/cycle-reports", route(runCycleCron));
+
+app.get(
+  "/login",
+  route(async (req, res) => {
+    if (await signedIn(req)) return res.redirect("/");
+    const flash = takeFlash(req);
+    clearFlash(res);
+    res.send(`<!DOCTYPE html>
 <html lang="en-AU">
 <head>
   <meta charset="utf-8">
@@ -330,50 +368,59 @@ app.get("/login", (req, res) => {
   </form>
 </body>
 </html>`);
-});
+  })
+);
 
-app.post("/login", (req, res) => {
-  const password = req.body.password || "";
-  if (!store.verifyPassword(password, store.getSetting("password_hash"))) {
-    setFlash(res, "That password is not correct.", "warn");
-    return res.redirect("/login");
-  }
-  const token = crypto.randomBytes(24).toString("hex");
-  store.db.prepare("INSERT INTO sessions (token, created_at) VALUES (?, ?)").run(token, store.nowIso());
-  res.cookie(COOKIE, token, { httpOnly: true, sameSite: "lax" });
-  res.redirect("/");
-});
+app.post(
+  "/login",
+  route(async (req, res) => {
+    const password = req.body.password || "";
+    if (!store.verifyPassword(password, await store.getSetting("password_hash"))) {
+      setFlash(res, "That password is not correct.", "warn");
+      return res.redirect("/login");
+    }
+    const token = crypto.randomBytes(24).toString("hex");
+    await store.query("INSERT INTO sessions (token, created_at) VALUES ($1, $2)", [token, store.nowIso()]);
+    res.cookie(COOKIE, token, cookieOptions());
+    res.redirect("/");
+  })
+);
 
-app.post("/logout", (req, res) => {
-  const token = req.cookies[COOKIE];
-  if (token) store.db.prepare("DELETE FROM sessions WHERE token = ?").run(token);
-  res.clearCookie(COOKIE);
-  res.redirect("/login");
-});
+app.post(
+  "/logout",
+  route(async (req, res) => {
+    const token = req.cookies[COOKIE];
+    if (token) await store.query("DELETE FROM sessions WHERE token = $1", [token]);
+    res.clearCookie(COOKIE);
+    res.redirect("/login");
+  })
+);
 
 app.use(requireAuth);
 
-app.get("/", (req, res) => {
-  const flash = takeFlash(req);
-  clearFlash(res);
-  const leads = store.db.prepare("SELECT COUNT(*) AS n FROM leads").get().n;
-  const worthy = store.db.prepare("SELECT COUNT(*) AS n FROM leads WHERE meets_client_brief = 'Yes'").get().n;
-  const clients = store.db.prepare("SELECT COUNT(*) AS n FROM clients WHERE status = 'Active'").get().n;
-  const waiting = store.db.prepare("SELECT COUNT(*) AS n FROM reports WHERE email_status = 'waiting_for_credentials'").get().n;
-  const recent = store.db
-    .prepare(
+app.get(
+  "/",
+  route(async (req, res) => {
+    const flash = takeFlash(req);
+    clearFlash(res);
+    const leads = Number((await store.one("SELECT COUNT(*)::int AS n FROM leads")).n);
+    const worthy = Number((await store.one("SELECT COUNT(*)::int AS n FROM leads WHERE meets_client_brief = 'Yes'")).n);
+    const clients = Number((await store.one("SELECT COUNT(*)::int AS n FROM clients WHERE status = 'Active'")).n);
+    const waiting = Number(
+      (await store.one("SELECT COUNT(*)::int AS n FROM reports WHERE email_status = 'waiting_for_credentials'")).n
+    );
+    const recent = await store.query(
       `SELECT leads.*, clients.company_name AS client_name
        FROM leads LEFT JOIN clients ON clients.id = leads.client_id
        ORDER BY leads.updated_at DESC LIMIT 8`
-    )
-    .all();
-  const mail = mailConfig();
-  res.send(
-    layout({
-      title: "Overview",
-      nav: "/",
-      flash,
-      body: `
+    );
+    const mail = mailConfig();
+    res.send(
+      layout({
+        title: "Overview",
+        nav: "/",
+        flash,
+        body: `
         <div class="page-head">
           <div>
             <p class="eyebrow">AppointmentHQ</p>
@@ -397,9 +444,10 @@ app.get("/", (req, res) => {
           ${leadTable(recent)}
         </section>
       `,
-    })
-  );
-});
+      })
+    );
+  })
+);
 
 function leadTable(rows) {
   if (!rows.length) return `<p class="muted">No leads yet.</p>`;
@@ -421,106 +469,120 @@ function leadTable(rows) {
   </table>`;
 }
 
-app.get("/leads", (req, res) => {
-  const flash = takeFlash(req);
-  clearFlash(res);
-  const rows = store.db
-    .prepare(
+app.get(
+  "/leads",
+  route(async (req, res) => {
+    const flash = takeFlash(req);
+    clearFlash(res);
+    const rows = await store.query(
       `SELECT leads.*, clients.company_name AS client_name
        FROM leads LEFT JOIN clients ON clients.id = leads.client_id
        ORDER BY leads.date_received DESC, leads.id DESC`
-    )
-    .all();
-  res.send(
-    layout({
-      title: "Leads",
-      nav: "/leads",
-      flash,
-      body: `
+    );
+    res.send(
+      layout({
+        title: "Leads",
+        nav: "/leads",
+        flash,
+        body: `
         <div class="page-head">
           <div><p class="eyebrow">Lead Database</p><h1>Leads</h1></div>
           <a class="btn btn-primary" href="/leads/new">Add lead</a>
         </div>
         <section class="panel">${leadTable(rows)}</section>
       `,
-    })
-  );
-});
+      })
+    );
+  })
+);
 
-app.get("/leads/new", (req, res) => {
-  const clients = store.db.prepare("SELECT id, company_name FROM clients ORDER BY company_name").all();
-  res.send(
-    layout({
-      title: "Add lead",
-      nav: "/leads",
-      body: `
+app.get(
+  "/leads/new",
+  route(async (req, res) => {
+    const clients = await store.query("SELECT id, company_name FROM clients ORDER BY company_name");
+    res.send(
+      layout({
+        title: "Add lead",
+        nav: "/leads",
+        body: `
         <div class="page-head"><div><p class="eyebrow">Lead Database</p><h1>Add lead</h1></div></div>
         <form class="panel form" method="post" action="/leads">
           ${leadForm({}, clients)}
           <div class="form-actions"><button class="btn btn-primary" type="submit">Save lead</button></div>
         </form>
       `,
-    })
-  );
-});
+      })
+    );
+  })
+);
 
-app.post("/leads", (req, res) => {
-  const data = readLeadBody(req.body);
-  if (!data.buyer_name) {
-    setFlash(res, "Buyer name is required.", "warn");
-    return res.redirect("/leads/new");
-  }
-  const appointmentId = data.appointment_id || store.nextAppointmentId();
-  const stamp = store.nowIso();
-  const result = store.db
-    .prepare(
+app.post(
+  "/leads",
+  route(async (req, res) => {
+    const data = readLeadBody(req.body);
+    if (!data.buyer_name) {
+      setFlash(res, "Buyer name is required.", "warn");
+      return res.redirect("/leads/new");
+    }
+    const appointmentId = data.appointment_id || (await store.nextAppointmentId());
+    const stamp = store.nowIso();
+    const row = await store.one(
       `INSERT INTO leads (
         appointment_id, buyer_name, client_id, date_received, date_sent, email, phone,
         preferred_location, buyer_budget, property_type, finance_position, buying_timeframe,
         qualification_status, meets_client_brief, call_notes, lead_source, client_feedback,
         follow_up, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .run(
-      appointmentId,
-      data.buyer_name,
-      data.client_id,
-      data.date_received,
-      data.date_sent,
-      data.email,
-      data.phone,
-      data.preferred_location,
-      data.buyer_budget,
-      data.property_type,
-      data.finance_position,
-      data.buying_timeframe,
-      data.qualification_status,
-      data.meets_client_brief,
-      data.call_notes,
-      data.lead_source,
-      data.client_feedback,
-      data.follow_up,
-      stamp,
-      stamp
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
+      RETURNING id`,
+      [
+        appointmentId,
+        data.buyer_name,
+        data.client_id,
+        data.date_received,
+        data.date_sent,
+        data.email,
+        data.phone,
+        data.preferred_location,
+        data.buyer_budget,
+        data.property_type,
+        data.finance_position,
+        data.buying_timeframe,
+        data.qualification_status,
+        data.meets_client_brief,
+        data.call_notes,
+        data.lead_source,
+        data.client_feedback,
+        data.follow_up,
+        stamp,
+        stamp,
+      ]
     );
-  setFlash(res, "Lead saved.");
-  res.redirect(`/leads/${result.lastInsertRowid}`);
-});
+    setFlash(res, "Lead saved.");
+    res.redirect(`/leads/${row.id}`);
+  })
+);
 
-app.get("/leads/:id", (req, res) => {
-  const lead = store.leadById(Number(req.params.id));
-  if (!lead) return res.status(404).send("Lead not found");
-  const flash = takeFlash(req);
-  clearFlash(res);
-  const clients = store.db.prepare("SELECT id, company_name FROM clients WHERE status != 'Inactive' ORDER BY company_name").all();
-  const calls = store.db.prepare("SELECT * FROM calls WHERE lead_id = ? ORDER BY called_at DESC, id DESC").all(lead.id);
-  const reports = store.db.prepare("SELECT * FROM reports WHERE lead_id = ? ORDER BY id DESC").all(lead.id);
-  res.send(
-    layout({
-      title: lead.buyer_name,
-      nav: "/leads",
-      flash,
-      body: `
+app.get(
+  "/leads/:id",
+  route(async (req, res) => {
+    const lead = await store.leadById(Number(req.params.id));
+    if (!lead) return res.status(404).send("Lead not found");
+    const flash = takeFlash(req);
+    clearFlash(res);
+    const clients = await store.query(
+      "SELECT id, company_name FROM clients WHERE status != 'Inactive' ORDER BY company_name"
+    );
+    const calls = await store.query("SELECT * FROM calls WHERE lead_id = $1 ORDER BY called_at DESC, id DESC", [lead.id]);
+    const reports = await store.query(
+      "SELECT id, email_status FROM reports WHERE lead_id = $1 ORDER BY id DESC",
+      [lead.id]
+    );
+    res.send(
+      layout({
+        title: lead.buyer_name,
+        nav: "/leads",
+        flash,
+        body: `
         <div class="page-head">
           <div>
             <p class="eyebrow">${esc(lead.appointment_id || "Lead")}</p>
@@ -548,7 +610,7 @@ app.get("/leads/:id", (req, res) => {
               <form method="post" action="/leads/${lead.id}/assign" class="form">
                 <label>Client<select name="client_id" required>
                   <option value="">Choose a client</option>
-                  ${clients.map((c) => `<option value="${c.id}"${lead.client_id === c.id ? " selected" : ""}>${esc(c.company_name)}</option>`).join("")}
+                  ${clients.map((c) => `<option value="${c.id}"${Number(lead.client_id) === Number(c.id) ? " selected" : ""}>${esc(c.company_name)}</option>`).join("")}
                 </select></label>
                 <button class="btn btn-primary" type="submit">Assign lead and send report</button>
               </form>
@@ -583,131 +645,147 @@ app.get("/leads/:id", (req, res) => {
           </div>
         </div>
       `,
-    })
-  );
-});
-
-app.post("/leads/:id", (req, res) => {
-  const id = Number(req.params.id);
-  const lead = store.leadById(id);
-  if (!lead) return res.status(404).send("Lead not found");
-  const data = readLeadBody(req.body);
-  store.db
-    .prepare(
-      `UPDATE leads SET
-        appointment_id = ?, buyer_name = ?, client_id = ?, date_received = ?, date_sent = ?, email = ?, phone = ?,
-        preferred_location = ?, buyer_budget = ?, property_type = ?, finance_position = ?, buying_timeframe = ?,
-        qualification_status = ?, meets_client_brief = ?, call_notes = ?, lead_source = ?, client_feedback = ?,
-        follow_up = ?, updated_at = ?
-       WHERE id = ?`
-    )
-    .run(
-      data.appointment_id || lead.appointment_id,
-      data.buyer_name || lead.buyer_name,
-      data.client_id,
-      data.date_received,
-      data.date_sent,
-      data.email,
-      data.phone,
-      data.preferred_location,
-      data.buyer_budget,
-      data.property_type,
-      data.finance_position,
-      data.buying_timeframe,
-      data.qualification_status,
-      data.meets_client_brief,
-      data.call_notes,
-      data.lead_source,
-      data.client_feedback,
-      data.follow_up,
-      store.nowIso(),
-      id
+      })
     );
-  setFlash(res, "Lead updated.");
-  res.redirect(`/leads/${id}`);
-});
+  })
+);
 
-app.post("/leads/:id/worthy", (req, res) => {
-  const id = Number(req.params.id);
-  const value = req.body.meets_client_brief === "Yes" ? "Yes" : "No";
-  const status = value === "Yes" ? "Pre-Qualifying" : "Not Qualified";
-  store.db
-    .prepare("UPDATE leads SET meets_client_brief = ?, qualification_status = CASE WHEN qualification_status = 'Qualified & Sent' THEN qualification_status ELSE ? END, updated_at = ? WHERE id = ?")
-    .run(value, status, store.nowIso(), id);
-  setFlash(res, value === "Yes" ? "Marked appointment-worthy." : "Marked not appointment-worthy.");
-  res.redirect(`/leads/${id}`);
-});
+app.post(
+  "/leads/:id",
+  route(async (req, res) => {
+    const id = Number(req.params.id);
+    const lead = await store.leadById(id);
+    if (!lead) return res.status(404).send("Lead not found");
+    const data = readLeadBody(req.body);
+    await store.query(
+      `UPDATE leads SET
+        appointment_id = $1, buyer_name = $2, client_id = $3, date_received = $4, date_sent = $5, email = $6, phone = $7,
+        preferred_location = $8, buyer_budget = $9, property_type = $10, finance_position = $11, buying_timeframe = $12,
+        qualification_status = $13, meets_client_brief = $14, call_notes = $15, lead_source = $16, client_feedback = $17,
+        follow_up = $18, updated_at = $19
+       WHERE id = $20`,
+      [
+        data.appointment_id || lead.appointment_id,
+        data.buyer_name || lead.buyer_name,
+        data.client_id,
+        data.date_received,
+        data.date_sent,
+        data.email,
+        data.phone,
+        data.preferred_location,
+        data.buyer_budget,
+        data.property_type,
+        data.finance_position,
+        data.buying_timeframe,
+        data.qualification_status,
+        data.meets_client_brief,
+        data.call_notes,
+        data.lead_source,
+        data.client_feedback,
+        data.follow_up,
+        store.nowIso(),
+        id,
+      ]
+    );
+    setFlash(res, "Lead updated.");
+    res.redirect(`/leads/${id}`);
+  })
+);
 
-app.post("/leads/:id/calls", (req, res) => {
-  const id = Number(req.params.id);
-  const lead = store.leadById(id);
-  if (!lead) return res.status(404).send("Lead not found");
-  const notes = (req.body.notes || "").trim();
-  const outcome = (req.body.outcome || "").trim();
-  if (!notes) {
-    setFlash(res, "Add the call notes before saving.", "warn");
-    return res.redirect(`/leads/${id}`);
-  }
-  const calledAt = new Date().toLocaleString("en-AU", { timeZone: "Australia/Sydney" });
-  store.db
-    .prepare("INSERT INTO calls (lead_id, called_at, notes, outcome, created_at) VALUES (?, ?, ?, ?, ?)")
-    .run(id, calledAt, notes, outcome, store.nowIso());
-  const summary = [lead.call_notes, `${calledAt}: ${notes}${outcome ? ` (${outcome})` : ""}`].filter(Boolean).join("\n");
-  store.db.prepare("UPDATE leads SET call_notes = ?, follow_up = COALESCE(NULLIF(?, ''), follow_up), updated_at = ? WHERE id = ?").run(
-    summary,
-    outcome,
-    store.nowIso(),
-    id
-  );
-  setFlash(res, "Call saved.");
-  res.redirect(`/leads/${id}`);
-});
+app.post(
+  "/leads/:id/worthy",
+  route(async (req, res) => {
+    const id = Number(req.params.id);
+    const value = req.body.meets_client_brief === "Yes" ? "Yes" : "No";
+    const status = value === "Yes" ? "Pre-Qualifying" : "Not Qualified";
+    await store.query(
+      "UPDATE leads SET meets_client_brief = $1, qualification_status = CASE WHEN qualification_status = 'Qualified & Sent' THEN qualification_status ELSE $2 END, updated_at = $3 WHERE id = $4",
+      [value, status, store.nowIso(), id]
+    );
+    setFlash(res, value === "Yes" ? "Marked appointment-worthy." : "Marked not appointment-worthy.");
+    res.redirect(`/leads/${id}`);
+  })
+);
 
-app.post("/leads/:id/assign", async (req, res) => {
-  const id = Number(req.params.id);
-  const lead = store.leadById(id);
-  if (!lead) return res.status(404).send("Lead not found");
-  const clientId = Number(req.body.client_id);
-  const client = store.clientById(clientId);
-  if (!client) {
-    setFlash(res, "Choose a client before assigning.", "warn");
-    return res.redirect(`/leads/${id}`);
-  }
-  if (lead.meets_client_brief !== "Yes") {
-    setFlash(res, "Mark the lead appointment-worthy before assigning it.", "warn");
-    return res.redirect(`/leads/${id}`);
-  }
-  const sent = lead.date_sent || store.todaySydney();
-  store.db
-    .prepare(
-      `UPDATE leads SET client_id = ?, date_sent = ?, qualification_status = 'Qualified & Sent', updated_at = ? WHERE id = ?`
-    )
-    .run(client.id, sent, store.nowIso(), id);
-  try {
-    const result = await createHandover(id);
-    const mailNote =
-      result.mail.status === "sent"
-        ? `Report emailed to ${client.email}.`
-        : result.mail.status === "waiting_for_credentials"
-          ? "PDF generated. Email is waiting for SMTP credentials."
-          : `PDF generated. Email did not send: ${result.mail.detail}`;
-    setFlash(res, `Lead assigned to ${client.company_name}. ${mailNote}`, result.mail.status === "sent" ? "ok" : "warn");
-  } catch (err) {
-    setFlash(res, err.message, "warn");
-  }
-  res.redirect(`/leads/${id}`);
-});
+app.post(
+  "/leads/:id/calls",
+  route(async (req, res) => {
+    const id = Number(req.params.id);
+    const lead = await store.leadById(id);
+    if (!lead) return res.status(404).send("Lead not found");
+    const notes = (req.body.notes || "").trim();
+    const outcome = (req.body.outcome || "").trim();
+    if (!notes) {
+      setFlash(res, "Add the call notes before saving.", "warn");
+      return res.redirect(`/leads/${id}`);
+    }
+    const calledAt = new Date().toLocaleString("en-AU", { timeZone: "Australia/Sydney" });
+    await store.query("INSERT INTO calls (lead_id, called_at, notes, outcome, created_at) VALUES ($1, $2, $3, $4, $5)", [
+      id,
+      calledAt,
+      notes,
+      outcome,
+      store.nowIso(),
+    ]);
+    const summary = [lead.call_notes, `${calledAt}: ${notes}${outcome ? ` (${outcome})` : ""}`].filter(Boolean).join("\n");
+    await store.query(
+      "UPDATE leads SET call_notes = $1, follow_up = COALESCE(NULLIF($2, ''), follow_up), updated_at = $3 WHERE id = $4",
+      [summary, outcome, store.nowIso(), id]
+    );
+    setFlash(res, "Call saved.");
+    res.redirect(`/leads/${id}`);
+  })
+);
 
-app.get("/clients", (req, res) => {
-  const flash = takeFlash(req);
-  clearFlash(res);
-  const rows = store.db.prepare("SELECT * FROM clients ORDER BY company_name").all();
-  res.send(
-    layout({
-      title: "Clients",
-      nav: "/clients",
-      flash,
-      body: `
+app.post(
+  "/leads/:id/assign",
+  route(async (req, res) => {
+    const id = Number(req.params.id);
+    const lead = await store.leadById(id);
+    if (!lead) return res.status(404).send("Lead not found");
+    const clientId = Number(req.body.client_id);
+    const client = await store.clientById(clientId);
+    if (!client) {
+      setFlash(res, "Choose a client before assigning.", "warn");
+      return res.redirect(`/leads/${id}`);
+    }
+    if (lead.meets_client_brief !== "Yes") {
+      setFlash(res, "Mark the lead appointment-worthy before assigning it.", "warn");
+      return res.redirect(`/leads/${id}`);
+    }
+    const sent = lead.date_sent || store.todaySydney();
+    await store.query(
+      `UPDATE leads SET client_id = $1, date_sent = $2, qualification_status = 'Qualified & Sent', updated_at = $3 WHERE id = $4`,
+      [client.id, sent, store.nowIso(), id]
+    );
+    try {
+      const result = await createHandover(id);
+      const mailNote =
+        result.mail.status === "sent"
+          ? `Report emailed to ${client.email}.`
+          : result.mail.status === "waiting_for_credentials"
+            ? "PDF generated. Email is waiting for SMTP credentials."
+            : `PDF generated. Email did not send: ${result.mail.detail}`;
+      setFlash(res, `Lead assigned to ${client.company_name}. ${mailNote}`, result.mail.status === "sent" ? "ok" : "warn");
+    } catch (err) {
+      setFlash(res, err.message, "warn");
+    }
+    res.redirect(`/leads/${id}`);
+  })
+);
+
+app.get(
+  "/clients",
+  route(async (req, res) => {
+    const flash = takeFlash(req);
+    clearFlash(res);
+    const rows = await store.query("SELECT * FROM clients ORDER BY company_name");
+    res.send(
+      layout({
+        title: "Clients",
+        nav: "/clients",
+        flash,
+        body: `
         <div class="page-head">
           <div><p class="eyebrow">Client Database</p><h1>Clients</h1></div>
           <a class="btn btn-primary" href="/clients/new">Add client</a>
@@ -732,9 +810,10 @@ app.get("/clients", (req, res) => {
           }
         </section>
       `,
-    })
-  );
-});
+      })
+    );
+  })
+);
 
 app.get("/clients/new", (req, res) => {
   res.send(
@@ -752,73 +831,76 @@ app.get("/clients/new", (req, res) => {
   );
 });
 
-app.post("/clients", (req, res) => {
-  const data = readClientBody(req.body);
-  if (!data.company_name) {
-    setFlash(res, "Client / company name is required.", "warn");
-    return res.redirect("/clients/new");
-  }
-  try {
-    const result = store.db
-      .prepare(
+app.post(
+  "/clients",
+  route(async (req, res) => {
+    const data = readClientBody(req.body);
+    if (!data.company_name) {
+      setFlash(res, "Client / company name is required.", "warn");
+      return res.redirect("/clients/new");
+    }
+    try {
+      const row = await store.one(
         `INSERT INTO clients (
           company_name, client_type, package, monthly_target, contact_name, email, phone, status,
           billing_start_date, brief_budget, brief_location, brief_finance, brief_timeframe,
           brief_property_type, profile_notes, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        data.company_name,
-        data.client_type,
-        data.package,
-        data.monthly_target,
-        data.contact_name,
-        data.email,
-        data.phone,
-        data.status,
-        data.billing_start_date,
-        data.brief_budget,
-        data.brief_location,
-        data.brief_finance,
-        data.brief_timeframe,
-        data.brief_property_type,
-        data.profile_notes,
-        store.nowIso()
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+        RETURNING id`,
+        [
+          data.company_name,
+          data.client_type,
+          data.package,
+          data.monthly_target,
+          data.contact_name,
+          data.email,
+          data.phone,
+          data.status,
+          data.billing_start_date,
+          data.brief_budget,
+          data.brief_location,
+          data.brief_finance,
+          data.brief_timeframe,
+          data.brief_property_type,
+          data.profile_notes,
+          store.nowIso(),
+        ]
       );
-    setFlash(res, "Client saved.");
-    res.redirect(`/clients/${result.lastInsertRowid}`);
-  } catch (err) {
-    setFlash(res, "That client / company name is already in use.", "warn");
-    res.redirect("/clients/new");
-  }
-});
+      setFlash(res, "Client saved.");
+      res.redirect(`/clients/${row.id}`);
+    } catch (err) {
+      setFlash(res, "That client / company name is already in use.", "warn");
+      res.redirect("/clients/new");
+    }
+  })
+);
 
-app.get("/clients/:id", (req, res) => {
-  const client = store.clientById(Number(req.params.id));
-  if (!client) return res.status(404).send("Client not found");
-  const flash = takeFlash(req);
-  clearFlash(res);
-  const cycle = store.currentCycle(client.billing_start_date);
-  const leads = store.db
-    .prepare(
+app.get(
+  "/clients/:id",
+  route(async (req, res) => {
+    const client = await store.clientById(Number(req.params.id));
+    if (!client) return res.status(404).send("Client not found");
+    const flash = takeFlash(req);
+    clearFlash(res);
+    const cycle = store.currentCycle(client.billing_start_date);
+    const leads = await store.query(
       `SELECT leads.*, clients.company_name AS client_name
        FROM leads LEFT JOIN clients ON clients.id = leads.client_id
-       WHERE leads.client_id = ? ORDER BY leads.date_sent DESC, leads.id DESC`
-    )
-    .all(client.id);
-  const calls = store.db
-    .prepare(
+       WHERE leads.client_id = $1 ORDER BY leads.date_sent DESC, leads.id DESC`,
+      [client.id]
+    );
+    const calls = await store.query(
       `SELECT calls.*, leads.buyer_name, leads.appointment_id
        FROM calls JOIN leads ON leads.id = calls.lead_id
-       WHERE leads.client_id = ? ORDER BY calls.id DESC LIMIT 12`
-    )
-    .all(client.id);
-  res.send(
-    layout({
-      title: client.company_name,
-      nav: "/clients",
-      flash,
-      body: `
+       WHERE leads.client_id = $1 ORDER BY calls.id DESC LIMIT 12`,
+      [client.id]
+    );
+    res.send(
+      layout({
+        title: client.company_name,
+        nav: "/clients",
+        flash,
+        body: `
         <div class="page-head">
           <div>
             <p class="eyebrow">Client profile</p>
@@ -860,91 +942,102 @@ app.get("/clients/:id", (req, res) => {
           </div>
         </div>
       `,
-    })
-  );
-});
+      })
+    );
+  })
+);
 
-app.post("/clients/:id", (req, res) => {
-  const id = Number(req.params.id);
-  const client = store.clientById(id);
-  if (!client) return res.status(404).send("Client not found");
-  const data = readClientBody(req.body);
-  try {
-    store.db
-      .prepare(
+app.post(
+  "/clients/:id",
+  route(async (req, res) => {
+    const id = Number(req.params.id);
+    const client = await store.clientById(id);
+    if (!client) return res.status(404).send("Client not found");
+    const data = readClientBody(req.body);
+    try {
+      await store.query(
         `UPDATE clients SET
-          company_name = ?, client_type = ?, package = ?, monthly_target = ?, contact_name = ?, email = ?, phone = ?,
-          status = ?, billing_start_date = ?, brief_budget = ?, brief_location = ?, brief_finance = ?,
-          brief_timeframe = ?, brief_property_type = ?, profile_notes = ?
-         WHERE id = ?`
-      )
-      .run(
-        data.company_name,
-        data.client_type,
-        data.package,
-        data.monthly_target,
-        data.contact_name,
-        data.email,
-        data.phone,
-        data.status,
-        data.billing_start_date,
-        data.brief_budget,
-        data.brief_location,
-        data.brief_finance,
-        data.brief_timeframe,
-        data.brief_property_type,
-        data.profile_notes,
-        id
+          company_name = $1, client_type = $2, package = $3, monthly_target = $4, contact_name = $5, email = $6, phone = $7,
+          status = $8, billing_start_date = $9, brief_budget = $10, brief_location = $11, brief_finance = $12,
+          brief_timeframe = $13, brief_property_type = $14, profile_notes = $15
+         WHERE id = $16`,
+        [
+          data.company_name,
+          data.client_type,
+          data.package,
+          data.monthly_target,
+          data.contact_name,
+          data.email,
+          data.phone,
+          data.status,
+          data.billing_start_date,
+          data.brief_budget,
+          data.brief_location,
+          data.brief_finance,
+          data.brief_timeframe,
+          data.brief_property_type,
+          data.profile_notes,
+          id,
+        ]
       );
-    setFlash(res, "Client profile saved.");
-  } catch (err) {
-    setFlash(res, "That client / company name is already in use.", "warn");
-  }
-  res.redirect(`/clients/${id}`);
-});
+      setFlash(res, "Client profile saved.");
+    } catch (err) {
+      setFlash(res, "That client / company name is already in use.", "warn");
+    }
+    res.redirect(`/clients/${id}`);
+  })
+);
 
-app.post("/clients/:id/cycle-report", async (req, res) => {
-  const client = store.clientById(Number(req.params.id));
-  if (!client) return res.status(404).send("Client not found");
-  const cycle = store.currentCycle(client.billing_start_date) || {
-    start: client.billing_start_date || store.todaySydney(),
-    end: store.todaySydney(),
-  };
-  try {
-    const result = await createCycleReport(client.id, cycle);
-    const mailNote =
-      result.mail.status === "sent"
-        ? `Emailed to ${client.email}.`
-        : result.mail.status === "waiting_for_credentials"
-          ? "PDF generated. Email is waiting for SMTP credentials."
-          : `PDF generated. Email did not send: ${result.mail.detail}`;
-    setFlash(res, `Cycle report ready with ${result.count} qualified appointment${result.count === 1 ? "" : "s"}. ${mailNote}`, result.mail.status === "sent" ? "ok" : "warn");
-    res.redirect(`/reports`);
-  } catch (err) {
-    setFlash(res, err.message, "warn");
-    res.redirect(`/clients/${client.id}`);
-  }
-});
+app.post(
+  "/clients/:id/cycle-report",
+  route(async (req, res) => {
+    const client = await store.clientById(Number(req.params.id));
+    if (!client) return res.status(404).send("Client not found");
+    const cycle = store.currentCycle(client.billing_start_date) || {
+      start: client.billing_start_date || store.todaySydney(),
+      end: store.todaySydney(),
+    };
+    try {
+      const result = await createCycleReport(client.id, cycle);
+      const mailNote =
+        result.mail.status === "sent"
+          ? `Emailed to ${client.email}.`
+          : result.mail.status === "waiting_for_credentials"
+            ? "PDF generated. Email is waiting for SMTP credentials."
+            : `PDF generated. Email did not send: ${result.mail.detail}`;
+      setFlash(
+        res,
+        `Cycle report ready with ${result.count} qualified appointment${result.count === 1 ? "" : "s"}. ${mailNote}`,
+        result.mail.status === "sent" ? "ok" : "warn"
+      );
+      res.redirect(`/reports`);
+    } catch (err) {
+      setFlash(res, err.message, "warn");
+      res.redirect(`/clients/${client.id}`);
+    }
+  })
+);
 
-app.get("/reports", (req, res) => {
-  const flash = takeFlash(req);
-  clearFlash(res);
-  const rows = store.db
-    .prepare(
-      `SELECT reports.*, clients.company_name, leads.buyer_name, leads.appointment_id
+app.get(
+  "/reports",
+  route(async (req, res) => {
+    const flash = takeFlash(req);
+    clearFlash(res);
+    const rows = await store.query(
+      `SELECT reports.id, reports.kind, reports.cycle_start, reports.cycle_end, reports.email_status, reports.email_detail,
+              clients.company_name, leads.buyer_name, leads.appointment_id
        FROM reports
        LEFT JOIN clients ON clients.id = reports.client_id
        LEFT JOIN leads ON leads.id = reports.lead_id
        ORDER BY reports.id DESC`
-    )
-    .all();
-  const mail = mailConfig();
-  res.send(
-    layout({
-      title: "Reports",
-      nav: "/reports",
-      flash,
-      body: `
+    );
+    const mail = mailConfig();
+    res.send(
+      layout({
+        title: "Reports",
+        nav: "/reports",
+        flash,
+        body: `
         <div class="page-head">
           <div>
             <p class="eyebrow">PDF reports</p>
@@ -971,22 +1064,40 @@ app.get("/reports", (req, res) => {
           }
         </section>
       `,
-    })
-  );
+      })
+    );
+  })
+);
+
+app.get(
+  "/reports/:id/pdf",
+  route(async (req, res) => {
+    const row = await store.one("SELECT filename, pdf_bytes FROM reports WHERE id = $1", [Number(req.params.id)]);
+    if (!row || !row.pdf_bytes) return res.status(404).send("PDF not found");
+    const pdf = Buffer.isBuffer(row.pdf_bytes) ? row.pdf_bytes : Buffer.from(row.pdf_bytes);
+    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader("Content-Disposition", `inline; filename="${path.basename(row.filename || "report.pdf")}"`);
+    res.send(pdf);
+  })
+);
+
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  console.error(err);
+  res.status(500).send("The CRM could not complete that request.");
 });
 
-app.get("/reports/:id/pdf", (req, res) => {
-  const row = store.db.prepare("SELECT * FROM reports WHERE id = ?").get(Number(req.params.id));
-  if (!row || !row.pdf_path || !fs.existsSync(row.pdf_path)) return res.status(404).send("PDF not found");
-  res.setHeader("Content-Type", "application/pdf");
-  res.setHeader("Content-Disposition", `inline; filename="${path.basename(row.pdf_path)}"`);
-  fs.createReadStream(row.pdf_path).pipe(res);
-});
+module.exports = app;
 
-app.listen(PORT, "127.0.0.1", () => {
-  console.log(`AppointmentHQ CRM running at http://127.0.0.1:${PORT}`);
-  sendDueCycleReports().catch((err) => console.error("Cycle report check failed", err.message));
-  setInterval(() => {
-    sendDueCycleReports().catch((err) => console.error("Cycle report check failed", err.message));
-  }, 60 * 60 * 1000);
-});
+if (!process.env.VERCEL) {
+  app.listen(PORT, "127.0.0.1", () => {
+    console.log(`AppointmentHQ CRM running at http://127.0.0.1:${PORT}`);
+    store
+      .init()
+      .then(() => sendDueCycleReports())
+      .catch((err) => console.error("Startup failed", err.message));
+    setInterval(() => {
+      sendDueCycleReports().catch((err) => console.error("Cycle report check failed", err.message));
+    }, 60 * 60 * 1000);
+  });
+}

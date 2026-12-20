@@ -12,11 +12,22 @@ npm start
 
 Open [http://127.0.0.1:3847](http://127.0.0.1:3847).
 
-On first start, if `CRM_PASSWORD` is not set, the shared password is written to `data/local-login.txt`. That file stays on this machine and is not committed.
+On first start, if `CRM_PASSWORD` is not set, the shared password is written to `data/local-login.txt`. That file stays on this machine and is not committed. Local records are stored in `.pglite/`.
+
+## Vercel
+
+The live app needs these environment variables:
+
+- `DATABASE_URL` from the Postgres database connected to the Vercel project
+- `CRM_PASSWORD`
+- `SESSION_SECRET`
+- `CRON_SECRET`
+
+Email sends only when `SMTP_HOST` and `SMTP_FROM` are also set.
 
 ## Email
 
-PDF reports are always generated. Email sends only when these are set in `.env`:
+PDF reports are always generated. Email sends only when these are set:
 
 - `SMTP_HOST`
 - `SMTP_PORT` (default 587)
@@ -28,4 +39,4 @@ Until then, each report is stored and marked as waiting for mail credentials.
 
 ## Data
 
-Records live in `data/crm.sqlite`. Generated PDFs live in `data/reports/`.
+On Vercel, records and PDF reports live in Postgres. Locally, they live in `.pglite/`.
