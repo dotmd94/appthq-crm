@@ -1,0 +1,6 @@
+node_modules/
+data/
+.pglite/
+.env
+*.log
+.DS_Store
