@@ -176,16 +176,6 @@ textarea { min-height: 7rem; resize: vertical; }
 .muted { color: var(--muted); }
 .row-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }
 
-.confirm-dialog {
-  width: min(28rem, calc(100% - 2rem));
-  padding: 0;
-  border: 1px solid var(--line);
-  background: #fff;
-}
-.confirm-dialog::backdrop { background: rgba(23, 19, 19, 0.45); }
-.confirm-card { padding: 1.3rem 1.3rem 0.4rem; }
-.confirm-card h2 { margin: 0.35rem 0 0.6rem; }
-.confirm-actions { padding: 0.8rem 1.3rem 1.3rem; }
 
 @media (max-width: 860px) {
   .stats, .grid-2, .form-grid { grid-template-columns: 1fr; }

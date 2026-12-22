@@ -15,6 +15,10 @@ const COOKIE = "ahq_session";
 
 const app = express();
 app.set("trust proxy", 1);
+app.use((req, res, next) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  next();
+});
 app.use(express.urlencoded({ extended: false }));
 app.use(express.json());
 app.use(cookieParser());
@@ -128,30 +132,16 @@ function layout({ title, nav, body, flash }) {
     ${flash ? `<div class="flash ${flash.kind === "warn" ? "flash-warn" : "flash-ok"}">${esc(flash.text)}</div>` : ""}
     ${body}
   </main>
-  <dialog class="confirm-dialog" id="confirm-delete">
-    <form method="dialog" class="confirm-card">
-      <p class="eyebrow">Confirm deletion</p>
-      <h2>Delete this record?</h2>
-      <p id="confirm-delete-text">This cannot be undone.</p>
-    </form>
-    <div class="form-actions confirm-actions">
-      <form method="dialog">
-        <button class="btn btn-ghost" value="cancel" type="submit">Cancel</button>
-      </form>
-      <form method="post" id="confirm-delete-form">
-        <button class="btn btn-danger" type="submit">Delete</button>
-      </form>
-    </div>
-  </dialog>
   <script>
-    const dialog = document.getElementById("confirm-delete");
-    const text = document.getElementById("confirm-delete-text");
-    const form = document.getElementById("confirm-delete-form");
     document.querySelectorAll("[data-delete-action]").forEach((button) => {
       button.addEventListener("click", () => {
-        text.textContent = button.getAttribute("data-delete-message") || "This cannot be undone.";
-        form.setAttribute("action", button.getAttribute("data-delete-action"));
-        dialog.showModal();
+        const message = button.getAttribute("data-delete-message") || "Delete this record?";
+        if (!window.confirm(message)) return;
+        const form = document.createElement("form");
+        form.method = "post";
+        form.action = button.getAttribute("data-delete-action");
+        document.body.appendChild(form);
+        form.submit();
       });
     });
   </script>
@@ -632,10 +622,16 @@ app.get(
             <section class="panel form">
               <h2>Appointment-worthy</h2>
               <p class="help">Mark whether this buyer meets the client brief and is worth sending as an appointment.</p>
-              <form method="post" action="/leads/${lead.id}/worthy" class="row-actions">
-                <button class="btn btn-primary" name="meets_client_brief" value="Yes" type="submit">Yes, appointment-worthy</button>
-                <button class="btn btn-ghost" name="meets_client_brief" value="No" type="submit">Not appointment-worthy</button>
-              </form>
+              <div class="row-actions">
+                <form method="post" action="/leads/${lead.id}/worthy">
+                  <input type="hidden" name="meets_client_brief" value="Yes">
+                  <button class="btn btn-primary" type="submit">Yes, appointment-worthy</button>
+                </form>
+                <form method="post" action="/leads/${lead.id}/worthy">
+                  <input type="hidden" name="meets_client_brief" value="No">
+                  <button class="btn btn-ghost" type="submit">Not appointment-worthy</button>
+                </form>
+              </div>
             </section>
             <section class="panel form">
               <h2>Assign and send</h2>
@@ -729,7 +725,12 @@ app.post(
   "/leads/:id/worthy",
   route(async (req, res) => {
     const id = Number(req.params.id);
-    const value = req.body.meets_client_brief === "Yes" ? "Yes" : "No";
+    const requested = String(req.body.meets_client_brief || "");
+    if (requested !== "Yes" && requested !== "No") {
+      setFlash(res, "Choose whether the lead is appointment-worthy.", "warn");
+      return res.redirect(`/leads/${id}`);
+    }
+    const value = requested;
     const status = value === "Yes" ? "Pre-Qualifying" : "Not Qualified";
     await store.query(
       "UPDATE leads SET meets_client_brief = $1, qualification_status = CASE WHEN qualification_status = 'Qualified & Sent' THEN qualification_status ELSE $2 END, updated_at = $3 WHERE id = $4",
