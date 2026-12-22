@@ -128,8 +128,39 @@ function layout({ title, nav, body, flash }) {
     ${flash ? `<div class="flash ${flash.kind === "warn" ? "flash-warn" : "flash-ok"}">${esc(flash.text)}</div>` : ""}
     ${body}
   </main>
+  <dialog class="confirm-dialog" id="confirm-delete">
+    <form method="dialog" class="confirm-card">
+      <p class="eyebrow">Confirm deletion</p>
+      <h2>Delete this record?</h2>
+      <p id="confirm-delete-text">This cannot be undone.</p>
+    </form>
+    <div class="form-actions confirm-actions">
+      <form method="dialog">
+        <button class="btn btn-ghost" value="cancel" type="submit">Cancel</button>
+      </form>
+      <form method="post" id="confirm-delete-form">
+        <button class="btn btn-danger" type="submit">Delete</button>
+      </form>
+    </div>
+  </dialog>
+  <script>
+    const dialog = document.getElementById("confirm-delete");
+    const text = document.getElementById("confirm-delete-text");
+    const form = document.getElementById("confirm-delete-form");
+    document.querySelectorAll("[data-delete-action]").forEach((button) => {
+      button.addEventListener("click", () => {
+        text.textContent = button.getAttribute("data-delete-message") || "This cannot be undone.";
+        form.setAttribute("action", button.getAttribute("data-delete-action"));
+        dialog.showModal();
+      });
+    });
+  </script>
 </body>
 </html>`;
+}
+
+function deleteButton(action, message) {
+  return `<button class="btn btn-ghost btn-small" type="button" data-delete-action="${esc(action)}" data-delete-message="${esc(message)}">Delete</button>`;
 }
 
 function takeFlash(req) {
@@ -452,7 +483,7 @@ app.get(
 function leadTable(rows) {
   if (!rows.length) return `<p class="muted">No leads yet.</p>`;
   return `<table>
-    <thead><tr><th>Appointment</th><th>Buyer</th><th>Status</th><th>Worthy</th><th>Client</th></tr></thead>
+    <thead><tr><th>Appointment</th><th>Buyer</th><th>Status</th><th>Worthy</th><th>Client</th><th></th></tr></thead>
     <tbody>
       ${rows
         .map(
@@ -462,6 +493,7 @@ function leadTable(rows) {
             <td>${esc(lead.qualification_status)}</td>
             <td>${badge(lead.meets_client_brief)}</td>
             <td>${esc(lead.client_name || "Unassigned")}</td>
+            <td>${deleteButton(`/leads/${lead.id}/delete`, `Delete lead ${lead.buyer_name}? This also removes its call notes and reports.`)}</td>
           </tr>`
         )
         .join("")}
@@ -589,6 +621,7 @@ app.get(
             <h1>${esc(lead.buyer_name)}</h1>
             <p class="lede">${esc(lead.qualification_status)} · Appointment-worthy: ${esc(lead.meets_client_brief)} · ${esc(lead.client_name || "Unassigned")}</p>
           </div>
+          ${deleteButton(`/leads/${lead.id}/delete`, `Delete lead ${lead.buyer_name}? This also removes its call notes and reports.`)}
         </div>
         <div class="grid-2">
           <form class="panel form" method="post" action="/leads/${lead.id}">
@@ -738,6 +771,20 @@ app.post(
 );
 
 app.post(
+  "/leads/:id/delete",
+  route(async (req, res) => {
+    const id = Number(req.params.id);
+    const lead = await store.leadById(id);
+    if (!lead) return res.status(404).send("Lead not found");
+    await store.query("DELETE FROM reports WHERE lead_id = $1", [id]);
+    await store.query("DELETE FROM calls WHERE lead_id = $1", [id]);
+    await store.query("DELETE FROM leads WHERE id = $1", [id]);
+    setFlash(res, `Lead ${lead.buyer_name} deleted.`);
+    res.redirect("/leads");
+  })
+);
+
+app.post(
   "/leads/:id/assign",
   route(async (req, res) => {
     const id = Number(req.params.id);
@@ -793,7 +840,7 @@ app.get(
         <section class="panel">
           ${
             rows.length
-              ? `<table><thead><tr><th>Client</th><th>Package</th><th>Target</th><th>Status</th><th>Cycle start</th></tr></thead><tbody>
+              ? `<table><thead><tr><th>Client</th><th>Package</th><th>Target</th><th>Status</th><th>Cycle start</th><th></th></tr></thead><tbody>
                 ${rows
                   .map(
                     (c) => `<tr>
@@ -802,6 +849,7 @@ app.get(
                       <td>${esc(c.monthly_target ?? "—")}</td>
                       <td>${esc(c.status)}</td>
                       <td>${esc(displayDate(c.billing_start_date))}</td>
+                      <td>${deleteButton(`/clients/${c.id}/delete`, `Delete client ${c.company_name}? Assigned leads will be kept and marked unassigned.`)}</td>
                     </tr>`
                   )
                   .join("")}
@@ -907,9 +955,12 @@ app.get(
             <h1>${esc(client.company_name)}</h1>
             <p class="lede">${esc(client.contact_name || "No contact name")} · ${esc(client.email || "No email")} · ${esc(client.status)}</p>
           </div>
-          <form method="post" action="/clients/${client.id}/cycle-report">
-            <button class="btn btn-primary" type="submit">Generate cycle PDF and email</button>
-          </form>
+          <div class="row-actions">
+            <form method="post" action="/clients/${client.id}/cycle-report">
+              <button class="btn btn-primary" type="submit">Generate cycle PDF and email</button>
+            </form>
+            ${deleteButton(`/clients/${client.id}/delete`, `Delete client ${client.company_name}? Assigned leads will be kept and marked unassigned.`)}
+          </div>
         </div>
         <div class="stats">
           <div class="stat"><strong>${esc(client.package || "—")}</strong><span>Package</span></div>
@@ -985,6 +1036,20 @@ app.post(
       setFlash(res, "That client / company name is already in use.", "warn");
     }
     res.redirect(`/clients/${id}`);
+  })
+);
+
+app.post(
+  "/clients/:id/delete",
+  route(async (req, res) => {
+    const id = Number(req.params.id);
+    const client = await store.clientById(id);
+    if (!client) return res.status(404).send("Client not found");
+    await store.query("UPDATE leads SET client_id = NULL, updated_at = $1 WHERE client_id = $2", [store.nowIso(), id]);
+    await store.query("DELETE FROM reports WHERE client_id = $1", [id]);
+    await store.query("DELETE FROM clients WHERE id = $1", [id]);
+    setFlash(res, `Client ${client.company_name} deleted.`);
+    res.redirect("/clients");
   })
 );
 
