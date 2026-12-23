@@ -132,25 +132,14 @@ function layout({ title, nav, body, flash }) {
     ${flash ? `<div class="flash ${flash.kind === "warn" ? "flash-warn" : "flash-ok"}">${esc(flash.text)}</div>` : ""}
     ${body}
   </main>
-  <script>
-    document.querySelectorAll("[data-delete-action]").forEach((button) => {
-      button.addEventListener("click", () => {
-        const message = button.getAttribute("data-delete-message") || "Delete this record?";
-        if (!window.confirm(message)) return;
-        const form = document.createElement("form");
-        form.method = "post";
-        form.action = button.getAttribute("data-delete-action");
-        document.body.appendChild(form);
-        form.submit();
-      });
-    });
-  </script>
 </body>
 </html>`;
 }
 
 function deleteButton(action, message) {
-  return `<button class="btn btn-ghost btn-small" type="button" data-delete-action="${esc(action)}" data-delete-message="${esc(message)}">Delete</button>`;
+  return `<form class="inline-delete" method="post" action="${esc(action)}" onsubmit="return confirm(${esc(JSON.stringify(message))})">
+    <button class="btn btn-ghost btn-small" type="submit">Delete</button>
+  </form>`;
 }
 
 function takeFlash(req) {
@@ -787,7 +776,10 @@ app.post(
   route(async (req, res) => {
     const id = Number(req.params.id);
     const lead = await store.leadById(id);
-    if (!lead) return res.status(404).send("Lead not found");
+    if (!lead) {
+      setFlash(res, "That lead is already deleted.", "warn");
+      return res.redirect("/leads");
+    }
     await store.query("DELETE FROM reports WHERE lead_id = $1", [id]);
     await store.query("DELETE FROM calls WHERE lead_id = $1", [id]);
     await store.query("DELETE FROM leads WHERE id = $1", [id]);

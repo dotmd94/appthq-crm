@@ -175,6 +175,7 @@ textarea { min-height: 7rem; resize: vertical; }
 
 .muted { color: var(--muted); }
 .row-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.inline-delete { display: inline; margin: 0; }
 
 
 @media (max-width: 860px) {
