@@ -178,6 +178,17 @@ function displayDate(iso) {
   return `${d}/${m}/${y}`;
 }
 
+function isoDate(value) {
+  if (!value) return "";
+  if (value instanceof Date && !Number.isNaN(value.getTime())) {
+    const year = value.getUTCFullYear();
+    const month = String(value.getUTCMonth() + 1).padStart(2, "0");
+    const day = String(value.getUTCDate()).padStart(2, "0");
+    return `${year}-${month}-${day}`;
+  }
+  return String(value).slice(0, 10);
+}
+
 function badge(value) {
   const kind = value === "Yes" ? "yes" : value === "No" ? "no" : "pending";
   return `<span class="badge badge-${kind}">${esc(value || "Pending")}</span>`;
@@ -1159,8 +1170,8 @@ app.post(
     }
     const pdf = Buffer.isBuffer(row.pdf_bytes) ? row.pdf_bytes : Buffer.from(row.pdf_bytes);
     const to = row.email_to || row.client_email || "";
-    const cycleStart = String(row.cycle_start || "").slice(0, 10);
-    const cycleEnd = String(row.cycle_end || "").slice(0, 10);
+    const cycleStart = isoDate(row.cycle_start);
+    const cycleEnd = isoDate(row.cycle_end);
     const subject =
       row.kind === "cycle"
         ? `AppointmentHQ cycle report ${cycleStart} to ${cycleEnd}`
