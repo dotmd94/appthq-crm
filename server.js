@@ -30,7 +30,6 @@ const LISTS = {
   packages: ["10", "20", "50", "Custom"],
   clientStatuses: ["Active", "Paused", "Inactive"],
   qualification: ["New Enquiry", "Pre-Qualifying", "Qualified & Sent", "Not Qualified", "On Hold"],
-  brief: ["Yes", "No", "Pending"],
   sources: ["Paid Ads", "Organic Search", "Website", "Social Media", "Referral", "Other", "Unknown"],
   feedback: [
     "Not updated",
@@ -132,6 +131,19 @@ function layout({ title, nav, body, flash }) {
     ${flash ? `<div class="flash ${flash.kind === "warn" ? "flash-warn" : "flash-ok"}">${esc(flash.text)}</div>` : ""}
     ${body}
   </main>
+  <script>
+    document.querySelectorAll("[data-worthy-choice]").forEach((group) => {
+      const boxes = [...group.querySelectorAll('input[type="checkbox"]')];
+      boxes.forEach((box) => {
+        box.addEventListener("change", () => {
+          if (!box.checked) return;
+          boxes.forEach((other) => {
+            if (other !== box) other.checked = false;
+          });
+        });
+      });
+    });
+  </script>
 </body>
 </html>`;
 }
@@ -183,6 +195,12 @@ function badge(value) {
   return `<span class="badge badge-${kind}">${esc(value || "Pending")}</span>`;
 }
 
+function worthyValue(value) {
+  const values = Array.isArray(value) ? value : [value];
+  const chosen = values.map((item) => String(item || "")).filter((item) => item === "Yes" || item === "No");
+  return chosen.length ? chosen[chosen.length - 1] : "Pending";
+}
+
 function leadForm(lead = {}, clients) {
   const clientOptions = [`<option value="">Unassigned</option>`]
     .concat(
@@ -207,7 +225,11 @@ function leadForm(lead = {}, clients) {
       <label>Buying Timeframe<input name="buying_timeframe" value="${esc(lead.buying_timeframe || "")}"></label>
       <label>Lead Source (if known)<select name="lead_source"><option value="">Unknown</option>${options(LISTS.sources, lead.lead_source)}</select></label>
       <label>Qualification Status<select name="qualification_status">${options(LISTS.qualification, lead.qualification_status || "New Enquiry")}</select></label>
-      <label>Meets Client Brief?<select name="meets_client_brief">${options(LISTS.brief, lead.meets_client_brief || "Pending")}</select></label>
+      <div class="span-2 worthy-choice" data-worthy-choice>
+        <span>Appointment-worthy</span>
+        <label class="check"><input type="checkbox" name="meets_client_brief" value="Yes"${lead.meets_client_brief === "Yes" ? " checked" : ""}> Yes</label>
+        <label class="check"><input type="checkbox" name="meets_client_brief" value="No"${lead.meets_client_brief === "No" ? " checked" : ""}> No</label>
+      </div>
       <label>Client / Company Assigned<select name="client_id">${clientOptions}</select></label>
       <label>Client Feedback / Outcome<select name="client_feedback">${options(LISTS.feedback, lead.client_feedback || "Not updated")}</select></label>
     </div>
@@ -258,7 +280,7 @@ function readLeadBody(body) {
     buying_timeframe: (body.buying_timeframe || "").trim(),
     lead_source: body.lead_source || "Unknown",
     qualification_status: body.qualification_status || "New Enquiry",
-    meets_client_brief: body.meets_client_brief || "Pending",
+    meets_client_brief: worthyValue(body.meets_client_brief),
     client_id: body.client_id ? Number(body.client_id) : null,
     client_feedback: body.client_feedback || "Not updated",
     call_notes: (body.call_notes || "").trim(),
@@ -682,20 +704,6 @@ app.get(
           </form>
           <div class="stack">
             <section class="panel form">
-              <h2>Appointment-worthy</h2>
-              <p class="help">Mark whether this buyer meets the client brief and is worth sending as an appointment.</p>
-              <div class="row-actions">
-                <form method="post" action="/leads/${lead.id}/worthy">
-                  <input type="hidden" name="meets_client_brief" value="Yes">
-                  <button class="btn btn-primary" type="submit">Yes, appointment-worthy</button>
-                </form>
-                <form method="post" action="/leads/${lead.id}/worthy">
-                  <input type="hidden" name="meets_client_brief" value="No">
-                  <button class="btn btn-ghost" type="submit">Not appointment-worthy</button>
-                </form>
-              </div>
-            </section>
-            <section class="panel form">
               <h2>Assign and send</h2>
               <p class="help">Assigning a worthy lead sets Date Sent, marks it Qualified &amp; Sent, writes the PDF, and emails the client.</p>
               <form method="post" action="/leads/${lead.id}/assign" class="form">
@@ -784,26 +792,6 @@ app.post(
       ]
     );
     setFlash(res, "Lead updated.");
-    res.redirect(`/leads/${id}`);
-  })
-);
-
-app.post(
-  "/leads/:id/worthy",
-  route(async (req, res) => {
-    const id = Number(req.params.id);
-    const requested = String(req.body.meets_client_brief || "");
-    if (requested !== "Yes" && requested !== "No") {
-      setFlash(res, "Choose whether the lead is appointment-worthy.", "warn");
-      return res.redirect(`/leads/${id}`);
-    }
-    const value = requested;
-    const status = value === "Yes" ? "Pre-Qualifying" : "Not Qualified";
-    await store.query(
-      "UPDATE leads SET meets_client_brief = $1, qualification_status = CASE WHEN qualification_status = 'Qualified & Sent' THEN qualification_status ELSE $2 END, updated_at = $3 WHERE id = $4",
-      [value, status, store.nowIso(), id]
-    );
-    setFlash(res, value === "Yes" ? "Marked appointment-worthy." : "Marked not appointment-worthy.");
     res.redirect(`/leads/${id}`);
   })
 );
