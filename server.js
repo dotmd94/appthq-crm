@@ -453,7 +453,7 @@ app.get(
             <a class="btn btn-ghost" href="/clients/new">Add client</a>
           </div>
         </div>
-        ${mail.ready ? "" : `<div class="flash flash-warn">Email is not configured yet. Reports still generate as PDFs and stay ready to send once SMTP details are added.</div>`}
+        ${mail.ready ? "" : `<div class="flash flash-warn">Email is not configured yet. Reports still generate as PDFs and stay ready to send once the Google mail settings are added.</div>`}
         <div class="stats">
           <div class="stat"><strong>${leads}</strong><span>Leads</span></div>
           <div class="stat"><strong>${worthy}</strong><span>Appointment-worthy</span></div>
@@ -812,7 +812,7 @@ app.post(
         result.mail.status === "sent"
           ? `Report emailed to ${client.email}.`
           : result.mail.status === "waiting_for_credentials"
-            ? "PDF generated. Email is waiting for SMTP credentials."
+            ? "PDF generated. Email is waiting for the Google mail settings."
             : `PDF generated. Email did not send: ${result.mail.detail}`;
       setFlash(res, `Lead assigned to ${client.company_name}. ${mailNote}`, result.mail.status === "sent" ? "ok" : "warn");
     } catch (err) {
@@ -1069,7 +1069,7 @@ app.post(
         result.mail.status === "sent"
           ? `Emailed to ${client.email}.`
           : result.mail.status === "waiting_for_credentials"
-            ? "PDF generated. Email is waiting for SMTP credentials."
+            ? "PDF generated. Email is waiting for the Google mail settings."
             : `PDF generated. Email did not send: ${result.mail.detail}`;
       setFlash(
         res,
@@ -1108,13 +1108,13 @@ app.get(
           <div>
             <p class="eyebrow">PDF reports</p>
             <h1>Reports</h1>
-            <p class="lede">${mail.ready ? "Mail is configured. New reports will be emailed." : "Mail is not configured. PDFs are stored here and can be sent once SMTP details are added."}</p>
+            <p class="lede">${mail.ready ? "Mail is configured. New reports will be emailed." : "Mail is not configured yet. PDFs are stored here and can be sent once the Google mail settings are added in Vercel."}</p>
           </div>
         </div>
         <section class="panel">
           ${
             rows.length
-              ? `<table><thead><tr><th>Report</th><th>Client</th><th>Email</th><th>PDF</th></tr></thead><tbody>
+              ? `<table><thead><tr><th>Report</th><th>Client</th><th>Email</th><th>PDF</th><th></th></tr></thead><tbody>
                 ${rows
                   .map(
                     (row) => `<tr>
@@ -1122,6 +1122,11 @@ app.get(
                       <td>${esc(row.company_name || "—")}<div class="muted">${esc(row.buyer_name || "")}</div></td>
                       <td>${esc(row.email_status)}<div class="muted">${esc(row.email_detail || "")}</div></td>
                       <td><a href="/reports/${row.id}/pdf">Open PDF</a></td>
+                      <td>${
+                        row.email_status === "sent"
+                          ? ""
+                          : `<form method="post" action="/reports/${row.id}/send"><button class="btn btn-ghost btn-small" type="submit">Send email</button></form>`
+                      }</td>
                     </tr>`
                   )
                   .join("")}
@@ -1132,6 +1137,57 @@ app.get(
       `,
       })
     );
+  })
+);
+
+app.post(
+  "/reports/:id/send",
+  route(async (req, res) => {
+    const id = Number(req.params.id);
+    const row = await store.one(
+      `SELECT reports.*, clients.company_name, clients.email AS client_email,
+              leads.appointment_id, leads.buyer_name
+       FROM reports
+       LEFT JOIN clients ON clients.id = reports.client_id
+       LEFT JOIN leads ON leads.id = reports.lead_id
+       WHERE reports.id = $1`,
+      [id]
+    );
+    if (!row || !row.pdf_bytes) {
+      setFlash(res, "Report not found.", "warn");
+      return res.redirect("/reports");
+    }
+    const pdf = Buffer.isBuffer(row.pdf_bytes) ? row.pdf_bytes : Buffer.from(row.pdf_bytes);
+    const to = row.email_to || row.client_email || "";
+    const cycleStart = String(row.cycle_start || "").slice(0, 10);
+    const cycleEnd = String(row.cycle_end || "").slice(0, 10);
+    const subject =
+      row.kind === "cycle"
+        ? `AppointmentHQ cycle report ${cycleStart} to ${cycleEnd}`
+        : `AppointmentHQ qualified appointment ${row.appointment_id || ""}`.trim();
+    const text =
+      row.kind === "cycle"
+        ? `Attached is the AppointmentHQ report of qualified appointments sent to ${row.company_name || "the client"} from ${cycleStart} to ${cycleEnd}.`
+        : `A qualified buyer appointment has been assigned to ${row.company_name || "the client"}. The PDF report is attached.`;
+    const mail = await sendReportEmail({
+      to,
+      subject,
+      text,
+      pdf,
+      filename: row.filename || "report.pdf",
+    });
+    await store.query("UPDATE reports SET email_to = $1, email_status = $2, email_detail = $3 WHERE id = $4", [
+      to,
+      mail.status,
+      mail.detail,
+      id,
+    ]);
+    setFlash(
+      res,
+      mail.status === "sent" ? `Report emailed to ${to}.` : mail.detail,
+      mail.status === "sent" ? "ok" : "warn"
+    );
+    res.redirect("/reports");
   })
 );
 

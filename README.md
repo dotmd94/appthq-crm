@@ -23,19 +23,20 @@ The live app needs these environment variables:
 - `SESSION_SECRET`
 - `CRON_SECRET`
 
-Email sends only when `SMTP_HOST` and `SMTP_FROM` are also set.
+Email sends only when the Google mail settings below are also set.
 
 ## Email
 
-PDF reports are always generated. Email sends only when these are set:
+`appthq.com.au` mail is hosted by Google Workspace. PDF reports are always generated. Email sends only when these are set:
 
-- `SMTP_HOST`
-- `SMTP_PORT` (default 587)
-- `SMTP_FROM`
-- `SMTP_USER` and `SMTP_PASS` if the provider needs a login
-- `SMTP_SECURE=true` for port 465
+- `SMTP_HOST=smtp.gmail.com`
+- `SMTP_PORT=587`
+- `SMTP_SECURE=false`
+- `SMTP_USER` the Google Workspace mailbox that sends the reports
+- `SMTP_PASS` a Google App Password for that mailbox, not the normal account password
+- `SMTP_FROM` the same mailbox, for example `AppointmentHQ <name@appthq.com.au>`
 
-Until then, each report is stored and marked as waiting for mail credentials.
+Until then, each report is stored and marked as waiting for mail credentials. After the settings are added, open Reports and use Send email for any report that has not been sent.
 
 ## Data
 
