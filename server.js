@@ -515,11 +515,14 @@ function leadTable(rows) {
         .map(
           (lead) => `<tr>
             <td><a href="/leads/${lead.id}">${esc(lead.appointment_id || "—")}</a></td>
-            <td>${esc(lead.buyer_name)}<div class="muted">${esc(lead.phone || "")}</div></td>
+            <td><a href="/leads/${lead.id}">${esc(lead.buyer_name)}</a><div class="muted">${esc(lead.phone || "")}</div></td>
             <td>${esc(lead.qualification_status)}</td>
             <td>${badge(lead.meets_client_brief)}</td>
             <td>${esc(lead.client_name || "Unassigned")}</td>
-            <td>${deleteButton(`/leads/${lead.id}/delete`, `Delete lead ${lead.buyer_name}? This also removes its call notes and reports.`)}</td>
+            <td class="row-actions">
+              <a class="btn btn-ghost btn-small" href="/leads/${lead.id}">Edit</a>
+              ${deleteButton(`/leads/${lead.id}/delete`, `Delete lead ${lead.buyer_name}? This also removes its call notes and reports.`)}
+            </td>
           </tr>`
         )
         .join("")}
@@ -663,6 +666,7 @@ app.get(
             <p class="eyebrow">${esc(lead.appointment_id || "Lead")}</p>
             <h1>${esc(lead.buyer_name)}</h1>
             <p class="lede">${esc(lead.qualification_status)} · Appointment-worthy: ${esc(lead.meets_client_brief)} · ${esc(lead.client_name || "Unassigned")}</p>
+            <p class="help">Edit any lead detail below, then save.</p>
           </div>
           <div class="row-actions">
             <form method="post" action="/leads/${lead.id}/send-report">
@@ -674,7 +678,7 @@ app.get(
         <div class="grid-2">
           <form class="panel form" method="post" action="/leads/${lead.id}">
             ${leadForm(lead, clients)}
-            <div class="form-actions"><button class="btn btn-primary" type="submit">Save lead</button></div>
+            <div class="form-actions"><button class="btn btn-primary" type="submit">Save lead changes</button></div>
           </form>
           <div class="stack">
             <section class="panel form">
@@ -928,7 +932,10 @@ app.get(
                       <td>${esc(c.monthly_target ?? "—")}</td>
                       <td>${esc(c.status)}</td>
                       <td>${esc(displayDate(c.billing_start_date))}</td>
-                      <td>${deleteButton(`/clients/${c.id}/delete`, `Delete client ${c.company_name}? Assigned leads will be kept and marked unassigned.`)}</td>
+                      <td class="row-actions">
+                        <a class="btn btn-ghost btn-small" href="/clients/${c.id}">Edit</a>
+                        ${deleteButton(`/clients/${c.id}/delete`, `Delete client ${c.company_name}? Assigned leads will be kept and marked unassigned.`)}
+                      </td>
                     </tr>`
                   )
                   .join("")}
@@ -1034,6 +1041,7 @@ app.get(
             <p class="eyebrow">Client profile</p>
             <h1>${esc(client.company_name)}</h1>
             <p class="lede">${esc(client.contact_name || "No contact name")} · ${esc(clientRecipients(client).join(", ") || "No email")} · ${esc(client.status)}</p>
+            <p class="help">Edit any client detail below, then save.</p>
           </div>
           <div class="row-actions">
             <form method="post" action="/clients/${client.id}/cycle-report">
@@ -1051,7 +1059,7 @@ app.get(
         <div class="grid-2">
           <form class="panel form" method="post" action="/clients/${client.id}">
             ${clientForm(client)}
-            <div class="form-actions"><button class="btn btn-primary" type="submit">Save profile</button></div>
+            <div class="form-actions"><button class="btn btn-primary" type="submit">Save client changes</button></div>
           </form>
           <div class="stack">
             <section class="panel">

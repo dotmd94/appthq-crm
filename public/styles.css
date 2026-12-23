@@ -175,7 +175,8 @@ textarea { min-height: 7rem; resize: vertical; }
 .call time { color: var(--muted); font-size: 0.85rem; }
 
 .muted { color: var(--muted); }
-.row-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.row-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }
+td.row-actions { white-space: nowrap; }
 .inline-delete { display: inline; margin: 0; }
 
 
