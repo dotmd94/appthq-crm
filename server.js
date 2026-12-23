@@ -464,7 +464,7 @@ app.get(
             <a class="btn btn-ghost" href="/clients/new">Add client</a>
           </div>
         </div>
-        ${mail.ready ? "" : `<div class="flash flash-warn">Email is not configured yet. Reports still generate as PDFs and stay ready to send once the Google mail settings are added.</div>`}
+        ${mail.ready ? "" : `<div class="flash flash-warn">Email is not configured yet. Reports still generate as PDFs and stay ready to send once Resend is connected.</div>`}
         <div class="stats">
           <div class="stat"><strong>${leads}</strong><span>Leads</span></div>
           <div class="stat"><strong>${worthy}</strong><span>Appointment-worthy</span></div>
@@ -823,7 +823,7 @@ app.post(
         result.mail.status === "sent"
           ? `Report emailed to ${client.email}.`
           : result.mail.status === "waiting_for_credentials"
-            ? "PDF generated. Email is waiting for the Google mail settings."
+            ? "PDF generated. Email is waiting for Resend."
             : `PDF generated. Email did not send: ${result.mail.detail}`;
       setFlash(res, `Lead assigned to ${client.company_name}. ${mailNote}`, result.mail.status === "sent" ? "ok" : "warn");
     } catch (err) {
@@ -1080,7 +1080,7 @@ app.post(
         result.mail.status === "sent"
           ? `Emailed to ${client.email}.`
           : result.mail.status === "waiting_for_credentials"
-            ? "PDF generated. Email is waiting for the Google mail settings."
+            ? "PDF generated. Email is waiting for Resend."
             : `PDF generated. Email did not send: ${result.mail.detail}`;
       setFlash(
         res,
@@ -1119,7 +1119,7 @@ app.get(
           <div>
             <p class="eyebrow">PDF reports</p>
             <h1>Reports</h1>
-            <p class="lede">${mail.ready ? "Mail is configured. New reports will be emailed." : "Mail is not configured yet. PDFs are stored here and can be sent once the Google mail settings are added in Vercel."}</p>
+            <p class="lede">${mail.ready ? "Mail is configured. New reports will be emailed." : "Mail is not configured yet. PDFs are stored here and can be sent once Resend is connected in Vercel."}</p>
           </div>
         </div>
         <section class="panel">

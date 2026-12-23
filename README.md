@@ -23,20 +23,20 @@ The live app needs these environment variables:
 - `SESSION_SECRET`
 - `CRON_SECRET`
 
-Email sends only when the Google mail settings below are also set.
+Email sends only when Resend is connected as described below.
 
 ## Email
 
-`appthq.com.au` mail is hosted by Google Workspace. PDF reports are always generated. Email sends only when these are set:
+PDF reports are always generated. Google App Passwords are not required. Email sends when these are set:
 
-- `SMTP_HOST=smtp.gmail.com`
-- `SMTP_PORT=587`
-- `SMTP_SECURE=false`
-- `SMTP_USER` the Google Workspace mailbox that sends the reports
-- `SMTP_PASS` a Google App Password for that mailbox, not the normal account password
-- `SMTP_FROM` the same mailbox, for example `AppointmentHQ <name@appthq.com.au>`
+- `RESEND_API_KEY` from the Resend account
+- `MAIL_FROM` an address on the verified domain, for example `AppointmentHQ <reports@appthq.com.au>`
 
-Until then, each report is stored and marked as waiting for mail credentials. After the settings are added, open Reports and use Send email for any report that has not been sent.
+`appthq.com.au` DNS is hosted at nameserver.net.au. Add the domain in Resend, copy the DNS records Resend shows, and add those records at the DNS host. Inbox mail can stay on Google Workspace.
+
+SMTP remains available as a fallback when `SMTP_HOST`, `SMTP_FROM`, `SMTP_USER` and `SMTP_PASS` are set.
+
+Until mail is connected, each report is stored and marked as waiting for mail credentials. After the settings are added, open Reports and use Send email for any report that has not been sent.
 
 ## Data
 
