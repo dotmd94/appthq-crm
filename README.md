@@ -36,6 +36,8 @@ PDF reports are always generated. Google App Passwords are not required. Email s
 
 SMTP remains available as a fallback when `SMTP_HOST`, `SMTP_FROM`, `SMTP_USER` and `SMTP_PASS` are set.
 
+Each client can have several report emails, one per line. Assigning a worthy lead emails those addresses. The add-lead page and the lead page also have a button to send that lead’s report.
+
 Until mail is connected, each report is stored and marked as waiting for mail credentials. After the settings are added, open Reports and use Send email for any report that has not been sent.
 
 ## Data

@@ -8,7 +8,7 @@ loadEnv(path.join(__dirname, ".env"));
 
 const store = require("./lib/db");
 const { writeHandoverPdf, writeCyclePdf } = require("./lib/pdf");
-const { mailConfig, sendReportEmail } = require("./lib/mail");
+const { mailConfig, sendReportEmail, recipientList } = require("./lib/mail");
 
 const PORT = Number(process.env.PORT || 3847);
 const COOKIE = "ahq_session";
@@ -225,6 +225,7 @@ function clientForm(client = {}) {
       <label>Monthly Target<input name="monthly_target" type="number" min="0" value="${esc(client.monthly_target ?? 10)}"></label>
       <label>Contact Name<input name="contact_name" value="${esc(client.contact_name || "")}"></label>
       <label>Email<input name="email" type="email" value="${esc(client.email || "")}"></label>
+      <label class="span-2">Report emails<textarea name="report_emails" placeholder="One email per line. Every address here receives the PDF reports.">${esc(client.report_emails || client.email || "")}</textarea></label>
       <label>Phone<input name="phone" value="${esc(client.phone || "")}"></label>
       <label>Status<select name="status">${options(LISTS.clientStatuses, client.status || "Active")}</select></label>
       <label>Billing cycle start<input name="billing_start_date" type="date" value="${esc(client.billing_start_date || store.todaySydney())}"></label>
@@ -265,16 +266,35 @@ function readLeadBody(body) {
   };
 }
 
+function parseEmails(value) {
+  return recipientList(value).filter((email) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email));
+}
+
+function clientRecipients(client = {}) {
+  const listed = parseEmails(client.report_emails || "");
+  if (listed.length) return listed;
+  return parseEmails(client.email || "");
+}
+
+function mailNote(mail, recipients) {
+  if (mail.status === "sent") return `Report emailed to ${recipients.join(", ")}.`;
+  if (mail.status === "waiting_for_credentials") return "PDF generated. Email is waiting for Resend.";
+  return `PDF generated. Email did not send: ${mail.detail}`;
+}
+
 function readClientBody(body) {
   const pack = body.package || "10";
   const target = body.monthly_target === "" || body.monthly_target == null ? Number(pack) || 0 : Number(body.monthly_target);
+  const recipients = parseEmails(body.report_emails || body.email || "");
+  const primary = (body.email || "").trim() || recipients[0] || "";
   return {
     company_name: (body.company_name || "").trim(),
     client_type: body.client_type || "Real estate agent",
     package: pack,
     monthly_target: Number.isFinite(target) ? target : 0,
     contact_name: (body.contact_name || "").trim(),
-    email: (body.email || "").trim(),
+    email: primary,
+    report_emails: recipients.join("\n"),
     phone: (body.phone || "").trim(),
     status: body.status || "Active",
     billing_start_date: body.billing_start_date || store.todaySydney(),
@@ -291,10 +311,11 @@ async function createHandover(leadId) {
   const lead = await store.leadById(leadId);
   const client = lead && lead.client_id ? await store.clientById(lead.client_id) : null;
   if (!lead || !client) throw new Error("Assign the lead to a client before generating a handover report.");
+  const recipients = clientRecipients(client);
   const filename = `handover-${lead.appointment_id || lead.id}.pdf`;
-  const pdf = await writeHandoverPdf({ client, lead });
+  const pdf = await writeHandoverPdf({ client: { ...client, email: recipients.join(", ") || client.email }, lead });
   const mail = await sendReportEmail({
-    to: client.email,
+    to: recipients,
     subject: `AppointmentHQ qualified appointment ${lead.appointment_id || ""}`.trim(),
     text: `A qualified buyer appointment has been assigned to ${client.company_name}. The PDF report is attached.`,
     pdf,
@@ -304,19 +325,34 @@ async function createHandover(leadId) {
     `INSERT INTO reports (kind, client_id, lead_id, pdf_bytes, filename, email_to, email_status, email_detail, created_at)
      VALUES ('handover', $1, $2, $3, $4, $5, $6, $7, $8)
      RETURNING id`,
-    [client.id, lead.id, pdf, filename, client.email || "", mail.status, mail.detail, store.nowIso()]
+    [client.id, lead.id, pdf, filename, recipients.join(", "), mail.status, mail.detail, store.nowIso()]
   );
-  return { reportId: Number(row.id), mail, pdf };
+  return { reportId: Number(row.id), mail, pdf, recipients };
+}
+
+async function sendLeadReport(leadId) {
+  const lead = await store.leadById(leadId);
+  if (!lead) throw new Error("Lead not found");
+  if (!lead.client_id) throw new Error("Assign the lead to a client before sending the report.");
+  if (lead.meets_client_brief !== "Yes") throw new Error("Mark the lead appointment-worthy before sending the report.");
+  if (lead.qualification_status !== "Qualified & Sent" || !lead.date_sent) {
+    await store.query(
+      `UPDATE leads SET date_sent = COALESCE(NULLIF(date_sent, ''), $1), qualification_status = 'Qualified & Sent', updated_at = $2 WHERE id = $3`,
+      [store.todaySydney(), store.nowIso(), leadId]
+    );
+  }
+  return createHandover(leadId);
 }
 
 async function createCycleReport(clientId, cycle) {
   const client = await store.clientById(clientId);
   if (!client) throw new Error("Client not found");
   const leads = await store.leadsForClientCycle(client.id, cycle.start, cycle.end);
+  const recipients = clientRecipients(client);
   const filename = `cycle-${client.id}-${cycle.start}.pdf`;
-  const pdf = await writeCyclePdf({ client, cycle, leads, sentCount: leads.length });
+  const pdf = await writeCyclePdf({ client: { ...client, email: recipients.join(", ") || client.email }, cycle, leads, sentCount: leads.length });
   const mail = await sendReportEmail({
-    to: client.email,
+    to: recipients,
     subject: `AppointmentHQ cycle report ${cycle.start} to ${cycle.end}`,
     text: `Attached is the AppointmentHQ report of qualified appointments sent to ${client.company_name} from ${cycle.start} to ${cycle.end}.`,
     pdf,
@@ -326,9 +362,9 @@ async function createCycleReport(clientId, cycle) {
     `INSERT INTO reports (kind, client_id, cycle_start, cycle_end, pdf_bytes, filename, email_to, email_status, email_detail, created_at)
      VALUES ('cycle', $1, $2, $3, $4, $5, $6, $7, $8, $9)
      RETURNING id`,
-    [client.id, cycle.start, cycle.end, pdf, filename, client.email || "", mail.status, mail.detail, store.nowIso()]
+    [client.id, cycle.start, cycle.end, pdf, filename, recipients.join(", "), mail.status, mail.detail, store.nowIso()]
   );
-  return { reportId: Number(row.id), mail, pdf, count: leads.length };
+  return { reportId: Number(row.id), mail, pdf, count: leads.length, recipients };
 }
 
 async function sendDueCycleReports() {
@@ -530,7 +566,11 @@ app.get(
         <div class="page-head"><div><p class="eyebrow">Lead Database</p><h1>Add lead</h1></div></div>
         <form class="panel form" method="post" action="/leads">
           ${leadForm({}, clients)}
-          <div class="form-actions"><button class="btn btn-primary" type="submit">Save lead</button></div>
+          <p class="help">Save and send report emails the assigned client as soon as the lead is appointment-worthy.</p>
+          <div class="form-actions">
+            <button class="btn btn-primary" type="submit">Save lead</button>
+            <button class="btn btn-ghost" type="submit" name="intent" value="send">Save and send report</button>
+          </div>
         </form>
       `,
       })
@@ -579,6 +619,19 @@ app.post(
         stamp,
       ]
     );
+    if (req.body.intent === "send") {
+      try {
+        const result = await sendLeadReport(row.id);
+        setFlash(
+          res,
+          `Lead saved. ${mailNote(result.mail, result.recipients)}`,
+          result.mail.status === "sent" ? "ok" : "warn"
+        );
+      } catch (err) {
+        setFlash(res, `Lead saved. ${err.message}`, "warn");
+      }
+      return res.redirect(`/leads/${row.id}`);
+    }
     setFlash(res, "Lead saved.");
     res.redirect(`/leads/${row.id}`);
   })
@@ -611,7 +664,12 @@ app.get(
             <h1>${esc(lead.buyer_name)}</h1>
             <p class="lede">${esc(lead.qualification_status)} · Appointment-worthy: ${esc(lead.meets_client_brief)} · ${esc(lead.client_name || "Unassigned")}</p>
           </div>
-          ${deleteButton(`/leads/${lead.id}/delete`, `Delete lead ${lead.buyer_name}? This also removes its call notes and reports.`)}
+          <div class="row-actions">
+            <form method="post" action="/leads/${lead.id}/send-report">
+              <button class="btn btn-primary" type="submit">Send lead report</button>
+            </form>
+            ${deleteButton(`/leads/${lead.id}/delete`, `Delete lead ${lead.buyer_name}? This also removes its call notes and reports.`)}
+          </div>
         </div>
         <div class="grid-2">
           <form class="panel form" method="post" action="/leads/${lead.id}">
@@ -641,7 +699,12 @@ app.get(
                   <option value="">Choose a client</option>
                   ${clients.map((c) => `<option value="${c.id}"${Number(lead.client_id) === Number(c.id) ? " selected" : ""}>${esc(c.company_name)}</option>`).join("")}
                 </select></label>
-                <button class="btn btn-primary" type="submit">Assign lead and send report</button>
+                <div class="form-actions">
+                  <button class="btn btn-primary" type="submit">Assign lead and send report</button>
+                </div>
+              </form>
+              <form method="post" action="/leads/${lead.id}/send-report">
+                <button class="btn btn-ghost" type="submit">Send lead report</button>
               </form>
               ${
                 reports.length
@@ -811,13 +874,25 @@ app.post(
     );
     try {
       const result = await createHandover(id);
-      const mailNote =
-        result.mail.status === "sent"
-          ? `Report emailed to ${client.email}.`
-          : result.mail.status === "waiting_for_credentials"
-            ? "PDF generated. Email is waiting for Resend."
-            : `PDF generated. Email did not send: ${result.mail.detail}`;
-      setFlash(res, `Lead assigned to ${client.company_name}. ${mailNote}`, result.mail.status === "sent" ? "ok" : "warn");
+      setFlash(
+        res,
+        `Lead assigned to ${client.company_name}. ${mailNote(result.mail, result.recipients)}`,
+        result.mail.status === "sent" ? "ok" : "warn"
+      );
+    } catch (err) {
+      setFlash(res, err.message, "warn");
+    }
+    res.redirect(`/leads/${id}`);
+  })
+);
+
+app.post(
+  "/leads/:id/send-report",
+  route(async (req, res) => {
+    const id = Number(req.params.id);
+    try {
+      const result = await sendLeadReport(id);
+      setFlash(res, mailNote(result.mail, result.recipients), result.mail.status === "sent" ? "ok" : "warn");
     } catch (err) {
       setFlash(res, err.message, "warn");
     }
@@ -894,10 +969,10 @@ app.post(
     try {
       const row = await store.one(
         `INSERT INTO clients (
-          company_name, client_type, package, monthly_target, contact_name, email, phone, status,
+          company_name, client_type, package, monthly_target, contact_name, email, report_emails, phone, status,
           billing_start_date, brief_budget, brief_location, brief_finance, brief_timeframe,
           brief_property_type, profile_notes, created_at
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
         RETURNING id`,
         [
           data.company_name,
@@ -906,6 +981,7 @@ app.post(
           data.monthly_target,
           data.contact_name,
           data.email,
+          data.report_emails,
           data.phone,
           data.status,
           data.billing_start_date,
@@ -957,7 +1033,7 @@ app.get(
           <div>
             <p class="eyebrow">Client profile</p>
             <h1>${esc(client.company_name)}</h1>
-            <p class="lede">${esc(client.contact_name || "No contact name")} · ${esc(client.email || "No email")} · ${esc(client.status)}</p>
+            <p class="lede">${esc(client.contact_name || "No contact name")} · ${esc(clientRecipients(client).join(", ") || "No email")} · ${esc(client.status)}</p>
           </div>
           <div class="row-actions">
             <form method="post" action="/clients/${client.id}/cycle-report">
@@ -1012,10 +1088,10 @@ app.post(
     try {
       await store.query(
         `UPDATE clients SET
-          company_name = $1, client_type = $2, package = $3, monthly_target = $4, contact_name = $5, email = $6, phone = $7,
-          status = $8, billing_start_date = $9, brief_budget = $10, brief_location = $11, brief_finance = $12,
-          brief_timeframe = $13, brief_property_type = $14, profile_notes = $15
-         WHERE id = $16`,
+          company_name = $1, client_type = $2, package = $3, monthly_target = $4, contact_name = $5, email = $6, report_emails = $7, phone = $8,
+          status = $9, billing_start_date = $10, brief_budget = $11, brief_location = $12, brief_finance = $13,
+          brief_timeframe = $14, brief_property_type = $15, profile_notes = $16
+         WHERE id = $17`,
         [
           data.company_name,
           data.client_type,
@@ -1023,6 +1099,7 @@ app.post(
           data.monthly_target,
           data.contact_name,
           data.email,
+          data.report_emails,
           data.phone,
           data.status,
           data.billing_start_date,
@@ -1068,15 +1145,9 @@ app.post(
     };
     try {
       const result = await createCycleReport(client.id, cycle);
-      const mailNote =
-        result.mail.status === "sent"
-          ? `Emailed to ${client.email}.`
-          : result.mail.status === "waiting_for_credentials"
-            ? "PDF generated. Email is waiting for Resend."
-            : `PDF generated. Email did not send: ${result.mail.detail}`;
       setFlash(
         res,
-        `Cycle report ready with ${result.count} qualified appointment${result.count === 1 ? "" : "s"}. ${mailNote}`,
+        `Cycle report ready with ${result.count} qualified appointment${result.count === 1 ? "" : "s"}. ${mailNote(result.mail, result.recipients)}`,
         result.mail.status === "sent" ? "ok" : "warn"
       );
       res.redirect(`/reports`);
@@ -1148,7 +1219,7 @@ app.post(
   route(async (req, res) => {
     const id = Number(req.params.id);
     const row = await store.one(
-      `SELECT reports.*, clients.company_name, clients.email AS client_email,
+      `SELECT reports.*, clients.company_name, clients.email AS client_email, clients.report_emails,
               leads.appointment_id, leads.buyer_name
        FROM reports
        LEFT JOIN clients ON clients.id = reports.client_id
@@ -1161,7 +1232,8 @@ app.post(
       return res.redirect("/reports");
     }
     const pdf = Buffer.isBuffer(row.pdf_bytes) ? row.pdf_bytes : Buffer.from(row.pdf_bytes);
-    const to = row.email_to || row.client_email || "";
+    const recipients = clientRecipients({ email: row.client_email, report_emails: row.report_emails });
+    const to = recipients.join(", ") || row.email_to || "";
     const cycleStart = isoDate(row.cycle_start);
     const cycleEnd = isoDate(row.cycle_end);
     const subject =
@@ -1173,7 +1245,7 @@ app.post(
         ? `Attached is the AppointmentHQ report of qualified appointments sent to ${row.company_name || "the client"} from ${cycleStart} to ${cycleEnd}.`
         : `A qualified buyer appointment has been assigned to ${row.company_name || "the client"}. The PDF report is attached.`;
     const mail = await sendReportEmail({
-      to,
+      to: recipients.length ? recipients : to,
       subject,
       text,
       pdf,
