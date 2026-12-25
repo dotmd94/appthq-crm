@@ -649,9 +649,11 @@ function leadTable(rows) {
             <td>${esc(lead.qualification_status)}</td>
             <td>${badge(lead.meets_client_brief)}</td>
             <td>${esc(lead.client_name || "Unassigned")}</td>
-            <td class="row-actions">
-              <a class="btn btn-ghost btn-small" href="/leads/${lead.id}">Edit</a>
-              ${deleteButton(`/leads/${lead.id}/delete`, `Delete lead ${lead.buyer_name}? This also removes its call notes and reports.`)}
+            <td class="cell-actions">
+              <div class="row-actions">
+                <a class="btn btn-ghost btn-small" href="/leads/${lead.id}">Edit</a>
+                ${deleteButton(`/leads/${lead.id}/delete`, `Delete lead ${lead.buyer_name}? This also removes its call notes and reports.`)}
+              </div>
             </td>
           </tr>`
         )
@@ -1029,9 +1031,11 @@ app.get(
                       <td>${esc(c.monthly_target ?? "—")}</td>
                       <td>${esc(c.status)}</td>
                       <td>${esc(displayDate(c.billing_start_date))}</td>
-                      <td class="row-actions">
-                        <a class="btn btn-ghost btn-small" href="/clients/${c.id}">Edit</a>
-                        ${deleteButton(`/clients/${c.id}/delete`, `Delete client ${c.company_name}? Assigned leads will be kept and marked unassigned.`)}
+                      <td class="cell-actions">
+                        <div class="row-actions">
+                          <a class="btn btn-ghost btn-small" href="/clients/${c.id}">Edit</a>
+                          ${deleteButton(`/clients/${c.id}/delete`, `Delete client ${c.company_name}? Assigned leads will be kept and marked unassigned.`)}
+                        </div>
                       </td>
                     </tr>`
                   )
