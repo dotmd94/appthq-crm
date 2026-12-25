@@ -27,14 +27,13 @@ Email sends only when Resend is connected as described below.
 
 ## Meta Lead Ads
 
-New Instant Form leads can be imported automatically. In the Meta app, set the Page webhook callback URL to `https://appthq-crm.vercel.app/api/meta/leads`, subscribe the Page to `leadgen`, and add these Vercel environment variables:
+New Instant Form leads can be imported automatically. In the Meta app, set the Page webhook callback URL to `https://appthq-crm.vercel.app/api/meta/leads`, subscribe each client Page to `leadgen`, and add these Vercel environment variables:
 
 - `META_VERIFY_TOKEN` the same verify token entered in the Meta app
 - `META_APP_SECRET` from the Meta app
-- `META_PAGE_ACCESS_TOKEN` a long-lived Page token with `leads_retrieval`
-- `META_PAGE_ID` optional. When set, leads from other Pages are ignored
+- `META_PAGE_ACCESS_TOKEN` optional fallback Page token with `leads_retrieval`
 
-Imported leads are saved as Paid Ads, New Enquiry, and appointment-worthy Pending. Staff still qualify the buyer and assign the client. Duplicate Meta deliveries are ignored.
+Each client record should store that client's Facebook Page ID and Page access token. Incoming leads are assigned to the client whose Page ID matches. Imported leads are saved as Paid Ads, New Enquiry, and appointment-worthy Pending. Staff still qualify the buyer before the report is sent. Duplicate Meta deliveries are ignored.
 
 ## Email
 

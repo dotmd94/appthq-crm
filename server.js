@@ -267,7 +267,10 @@ function clientForm(client = {}) {
       <label>Phone<input name="phone" value="${esc(client.phone || "")}"></label>
       <label>Status<select name="status">${options(LISTS.clientStatuses, client.status || "Active")}</select></label>
       <label>Billing cycle start<input name="billing_start_date" type="date" value="${esc(client.billing_start_date || store.todaySydney())}"></label>
+      <label>Facebook Page ID<input name="facebook_page_id" inputmode="numeric" value="${esc(client.facebook_page_id || "")}" placeholder="From this client's own Facebook Page"></label>
+      <label>Facebook Page access token<input name="facebook_page_access_token" type="password" value="" placeholder="${client.facebook_page_access_token ? "Saved. Leave blank to keep the current token." : "Needed to read this Page's leads"}" autocomplete="new-password"></label>
     </div>
+    <p class="help">Meta leads from this Facebook Page are assigned to this client automatically. Use the Page ID and a Page token from the client's own Facebook account.</p>
     <h2>Buyer brief</h2>
     <p class="help">The criteria AppointmentHQ checks before a lead is marked appointment-worthy.</p>
     <div class="form-grid">
@@ -314,14 +317,26 @@ function clientRecipients(client = {}) {
   return parseEmails(client.email || "");
 }
 
-async function saveMetaLead(event, accessToken) {
+async function clientForMetaPage(pageId) {
+  if (!pageId) return null;
+  return store.one(
+    "SELECT id, company_name, facebook_page_id, facebook_page_access_token FROM clients WHERE facebook_page_id = $1",
+    [pageId]
+  );
+}
+
+async function saveMetaLead(event, fallbackToken) {
   const existing = await store.one("SELECT id FROM leads WHERE meta_lead_id = $1", [event.leadgenId]);
   if (existing) return existing.id;
+  const client = await clientForMetaPage(event.pageId);
+  const accessToken = (client?.facebook_page_access_token || fallbackToken || "").trim();
+  if (!accessToken) throw new Error(`No Facebook Page token is available for Page ${event.pageId || "unknown"}.`);
   const lead = await fetchLead(event.leadgenId, accessToken);
   const { mapped, extras } = mapLeadFields(lead.field_data || []);
   const appointmentId = await store.nextAppointmentId();
   const stamp = store.nowIso();
   const buyerName = mapped.buyer_name || `Meta lead ${event.leadgenId.slice(-6)}`;
+  if (!client) extras.unshift(`No CRM client matched Facebook Page ID ${event.pageId || "unknown"}.`);
   try {
     const row = await store.one(
       `INSERT INTO leads (
@@ -334,7 +349,7 @@ async function saveMetaLead(event, accessToken) {
       [
         appointmentId,
         buyerName,
-        null,
+        client ? client.id : null,
         sydneyDateFromMeta(lead.created_time) || store.todaySydney(),
         null,
         mapped.email,
@@ -385,6 +400,8 @@ function readClientBody(body) {
     phone: (body.phone || "").trim(),
     status: body.status || "Active",
     billing_start_date: body.billing_start_date || store.todaySydney(),
+    facebook_page_id: String(body.facebook_page_id || "").trim(),
+    facebook_page_access_token: String(body.facebook_page_access_token || "").trim(),
     brief_budget: (body.brief_budget || "").trim(),
     brief_location: (body.brief_location || "").trim(),
     brief_finance: (body.brief_finance || "").trim(),
@@ -502,7 +519,7 @@ app.post(
     if (!verifySignature(req.rawBody, req.get("x-hub-signature-256"), config.appSecret)) {
       return res.status(401).send("Invalid signature.");
     }
-    const events = leadgenEvents(req.body, config.pageId);
+    const events = leadgenEvents(req.body);
     for (const event of events) {
       await saveMetaLead(event, config.pageAccessToken);
     }
@@ -602,7 +619,7 @@ app.get(
           </div>
         </div>
         ${mail.ready ? "" : `<div class="flash flash-warn">Email is not configured yet. Reports still generate as PDFs and stay ready to send once Resend is connected.</div>`}
-        ${meta.ready ? `<div class="flash flash-ok">Meta Lead Ads intake is connected. New Instant Form leads appear here automatically.</div>` : `<div class="flash flash-warn">Meta Lead Ads intake is waiting for the Meta app credentials. Until then, add those leads by hand.</div>`}
+        ${meta.ready ? `<div class="flash flash-ok">Meta Lead Ads intake is connected. New Instant Form leads are assigned to the client whose Facebook Page ID matches.</div>` : `<div class="flash flash-warn">Meta Lead Ads intake is waiting for the Meta app credentials. Until then, add those leads by hand.</div>`}
         <div class="stats">
           <div class="stat"><strong>${leads}</strong><span>Leads</span></div>
           <div class="stat"><strong>${worthy}</strong><span>Appointment-worthy</span></div>
@@ -663,7 +680,7 @@ app.get(
           <div><p class="eyebrow">Lead Database</p><h1>Leads</h1></div>
           <a class="btn btn-primary" href="/leads/new">Add lead</a>
         </div>
-        ${metaConfig().ready ? `<p class="help">Meta Lead Ads submissions are added automatically as Paid Ads, New Enquiry, and appointment-worthy Pending.</p>` : ""}
+        ${metaConfig().ready ? `<p class="help">Meta Lead Ads submissions are added automatically as Paid Ads, New Enquiry, and appointment-worthy Pending, and assigned to the client whose Facebook Page ID matches.</p>` : ""}
         <section class="panel">${leadTable(rows)}</section>
       `,
       })
@@ -1007,7 +1024,7 @@ app.get(
                 ${rows
                   .map(
                     (c) => `<tr>
-                      <td><a href="/clients/${c.id}">${esc(c.company_name)}</a><div class="muted">${esc(c.contact_name || "")}</div></td>
+                      <td><a href="/clients/${c.id}">${esc(c.company_name)}</a><div class="muted">${esc(c.contact_name || "")}${c.facebook_page_id ? ` · Page ${esc(c.facebook_page_id)}` : ""}</div></td>
                       <td>${esc(c.package || "—")}</td>
                       <td>${esc(c.monthly_target ?? "—")}</td>
                       <td>${esc(c.status)}</td>
@@ -1053,13 +1070,17 @@ app.post(
       setFlash(res, "Client / company name is required.", "warn");
       return res.redirect("/clients/new");
     }
+    if (data.facebook_page_id && !/^\d+$/.test(data.facebook_page_id)) {
+      setFlash(res, "Facebook Page ID should contain numbers only.", "warn");
+      return res.redirect("/clients/new");
+    }
     try {
       const row = await store.one(
         `INSERT INTO clients (
           company_name, client_type, package, monthly_target, contact_name, email, report_emails, phone, status,
           billing_start_date, brief_budget, brief_location, brief_finance, brief_timeframe,
-          brief_property_type, profile_notes, created_at
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+          brief_property_type, profile_notes, facebook_page_id, facebook_page_access_token, created_at
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
         RETURNING id`,
         [
           data.company_name,
@@ -1078,13 +1099,20 @@ app.post(
           data.brief_timeframe,
           data.brief_property_type,
           data.profile_notes,
+          data.facebook_page_id || null,
+          data.facebook_page_access_token || null,
           store.nowIso(),
         ]
       );
       setFlash(res, "Client saved.");
       res.redirect(`/clients/${row.id}`);
     } catch (err) {
-      setFlash(res, "That client / company name is already in use.", "warn");
+      const message = String(err.message || "");
+      setFlash(
+        res,
+        /facebook_page_id/i.test(message) ? "That Facebook Page ID is already saved on another client." : "That client / company name is already in use.",
+        "warn"
+      );
       res.redirect("/clients/new");
     }
   })
@@ -1173,13 +1201,18 @@ app.post(
     const client = await store.clientById(id);
     if (!client) return res.status(404).send("Client not found");
     const data = readClientBody(req.body);
+    if (data.facebook_page_id && !/^\d+$/.test(data.facebook_page_id)) {
+      setFlash(res, "Facebook Page ID should contain numbers only.", "warn");
+      return res.redirect(`/clients/${id}`);
+    }
     try {
       await store.query(
         `UPDATE clients SET
           company_name = $1, client_type = $2, package = $3, monthly_target = $4, contact_name = $5, email = $6, report_emails = $7, phone = $8,
           status = $9, billing_start_date = $10, brief_budget = $11, brief_location = $12, brief_finance = $13,
-          brief_timeframe = $14, brief_property_type = $15, profile_notes = $16
-         WHERE id = $17`,
+          brief_timeframe = $14, brief_property_type = $15, profile_notes = $16, facebook_page_id = $17,
+          facebook_page_access_token = $18
+         WHERE id = $19`,
         [
           data.company_name,
           data.client_type,
@@ -1197,12 +1230,19 @@ app.post(
           data.brief_timeframe,
           data.brief_property_type,
           data.profile_notes,
+          data.facebook_page_id || null,
+          data.facebook_page_access_token || client.facebook_page_access_token || null,
           id,
         ]
       );
       setFlash(res, "Client profile saved.");
     } catch (err) {
-      setFlash(res, "That client / company name is already in use.", "warn");
+      const message = String(err.message || "");
+      setFlash(
+        res,
+        /facebook_page_id/i.test(message) ? "That Facebook Page ID is already saved on another client." : "That client / company name is already in use.",
+        "warn"
+      );
     }
     res.redirect(`/clients/${id}`);
   })
