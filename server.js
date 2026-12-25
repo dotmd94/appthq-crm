@@ -9,6 +9,16 @@ loadEnv(path.join(__dirname, ".env"));
 const store = require("./lib/db");
 const { writeHandoverPdf, writeCyclePdf } = require("./lib/pdf");
 const { mailConfig, sendReportEmail, recipientList } = require("./lib/mail");
+const {
+  metaConfig,
+  verifyChallenge,
+  verifySignature,
+  mapLeadFields,
+  sydneyDateFromMeta,
+  leadgenEvents,
+  fetchLead,
+  notesFromLead,
+} = require("./lib/meta");
 
 const PORT = Number(process.env.PORT || 3847);
 const COOKIE = "ahq_session";
@@ -20,7 +30,13 @@ app.use((req, res, next) => {
   next();
 });
 app.use(express.urlencoded({ extended: false }));
-app.use(express.json());
+app.use(
+  express.json({
+    verify: (req, res, buf) => {
+      req.rawBody = buf;
+    },
+  })
+);
 app.use(cookieParser());
 app.use("/fonts", express.static(path.join(__dirname, "public", "fonts")));
 app.use("/styles.css", express.static(path.join(__dirname, "public", "styles.css")));
@@ -298,6 +314,55 @@ function clientRecipients(client = {}) {
   return parseEmails(client.email || "");
 }
 
+async function saveMetaLead(event, accessToken) {
+  const existing = await store.one("SELECT id FROM leads WHERE meta_lead_id = $1", [event.leadgenId]);
+  if (existing) return existing.id;
+  const lead = await fetchLead(event.leadgenId, accessToken);
+  const { mapped, extras } = mapLeadFields(lead.field_data || []);
+  const appointmentId = await store.nextAppointmentId();
+  const stamp = store.nowIso();
+  const buyerName = mapped.buyer_name || `Meta lead ${event.leadgenId.slice(-6)}`;
+  try {
+    const row = await store.one(
+      `INSERT INTO leads (
+        appointment_id, buyer_name, client_id, date_received, date_sent, email, phone,
+        preferred_location, buyer_budget, property_type, finance_position, buying_timeframe,
+        qualification_status, meets_client_brief, call_notes, lead_source, client_feedback,
+        follow_up, meta_lead_id, created_at, updated_at
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
+      RETURNING id`,
+      [
+        appointmentId,
+        buyerName,
+        null,
+        sydneyDateFromMeta(lead.created_time) || store.todaySydney(),
+        null,
+        mapped.email,
+        mapped.phone,
+        mapped.preferred_location,
+        mapped.buyer_budget,
+        mapped.property_type,
+        mapped.finance_position,
+        mapped.buying_timeframe,
+        "New Enquiry",
+        "Pending",
+        notesFromLead({ form_id: lead.form_id || event.formId, ad_id: lead.ad_id || event.adId }, extras),
+        "Paid Ads",
+        "Not updated",
+        "",
+        event.leadgenId,
+        stamp,
+        stamp,
+      ]
+    );
+    return row.id;
+  } catch (err) {
+    const duplicate = await store.one("SELECT id FROM leads WHERE meta_lead_id = $1", [event.leadgenId]);
+    if (duplicate) return duplicate.id;
+    throw err;
+  }
+}
+
 function mailNote(mail, recipients) {
   if (mail.status === "sent") return `Report emailed to ${recipients.join(", ")}.`;
   if (mail.status === "waiting_for_credentials") return "PDF generated. Email is waiting for Resend.";
@@ -421,6 +486,30 @@ async function runCycleCron(req, res) {
 app.get("/api/cron/cycle-reports", route(runCycleCron));
 app.post("/api/cron/cycle-reports", route(runCycleCron));
 
+app.get("/api/meta/leads", (req, res) => {
+  const config = metaConfig();
+  if (!config.verifyToken) return res.status(503).send("Meta webhook is not configured.");
+  const challenge = verifyChallenge(req.query, config.verifyToken);
+  if (!challenge) return res.status(403).send("Verification failed.");
+  res.status(200).type("text/plain").send(challenge);
+});
+
+app.post(
+  "/api/meta/leads",
+  route(async (req, res) => {
+    const config = metaConfig();
+    if (!config.ready) return res.status(503).send("Meta webhook is not configured.");
+    if (!verifySignature(req.rawBody, req.get("x-hub-signature-256"), config.appSecret)) {
+      return res.status(401).send("Invalid signature.");
+    }
+    const events = leadgenEvents(req.body, config.pageId);
+    for (const event of events) {
+      await saveMetaLead(event, config.pageAccessToken);
+    }
+    res.status(200).json({ ok: true });
+  })
+);
+
 app.get(
   "/login",
   route(async (req, res) => {
@@ -494,6 +583,7 @@ app.get(
        ORDER BY leads.updated_at DESC LIMIT 8`
     );
     const mail = mailConfig();
+    const meta = metaConfig();
     res.send(
       layout({
         title: "Overview",
@@ -512,6 +602,7 @@ app.get(
           </div>
         </div>
         ${mail.ready ? "" : `<div class="flash flash-warn">Email is not configured yet. Reports still generate as PDFs and stay ready to send once Resend is connected.</div>`}
+        ${meta.ready ? `<div class="flash flash-ok">Meta Lead Ads intake is connected. New Instant Form leads appear here automatically.</div>` : `<div class="flash flash-warn">Meta Lead Ads intake is waiting for the Meta app credentials. Until then, add those leads by hand.</div>`}
         <div class="stats">
           <div class="stat"><strong>${leads}</strong><span>Leads</span></div>
           <div class="stat"><strong>${worthy}</strong><span>Appointment-worthy</span></div>
@@ -572,6 +663,7 @@ app.get(
           <div><p class="eyebrow">Lead Database</p><h1>Leads</h1></div>
           <a class="btn btn-primary" href="/leads/new">Add lead</a>
         </div>
+        ${metaConfig().ready ? `<p class="help">Meta Lead Ads submissions are added automatically as Paid Ads, New Enquiry, and appointment-worthy Pending.</p>` : ""}
         <section class="panel">${leadTable(rows)}</section>
       `,
       })
